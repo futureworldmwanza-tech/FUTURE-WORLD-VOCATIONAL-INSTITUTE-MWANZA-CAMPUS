@@ -1,0 +1,6 @@
+{
+  "name": "Future World Vocational Institute",
+  "description": "Comprehensive institute management system for Future World Vocational Institute (Mwanza – Kisesa, Tanzania) covering student registration, 8 official courses, outreach program, payments & receipts, attendance, reports, printing, staff RBAC, activity logs, and backup/restore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

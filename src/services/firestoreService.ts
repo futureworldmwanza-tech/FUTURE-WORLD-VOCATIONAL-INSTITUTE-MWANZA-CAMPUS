@@ -1,0 +1,1446 @@
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+  deleteDoc,
+} from 'firebase/firestore';
+import { createUserWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail, signOut } from 'firebase/auth';
+import { auth, db, getSecondaryAuth, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  extractYearMonthFromDate,
+  getCourseRegPrefix,
+  getTanzaniaNowParts,
+  INSTITUTE_INFO,
+  inviteKeyFromEmail,
+  isAdminOrManager,
+  OFFICIAL_COURSES,
+  OUTREACH_OPTIONS,
+} from '../constants/catalog';
+import type {
+  ActivityLog,
+  AttendanceRecord,
+  AttendanceStatus,
+  BackupRecord,
+  Course,
+  DrivingClass,
+  DrivingOption,
+  InstitutePortalSettings,
+  OutreachOption,
+  OutreachStudent,
+  Payment,
+  Receipt,
+  SharedStaffSlot,
+  StaffMember,
+  StaffRole,
+  StaffStatus,
+  Student,
+  StudentStatus,
+} from '../types/institute';
+
+function makeId(prefix: string): string {
+  const rand = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now()}_${rand}`;
+}
+
+export async function logActivity(params: {
+  action: string;
+  category: ActivityLog['category'];
+  details: string;
+  targetId?: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: string;
+}) {
+  const id = makeId('log');
+  const tz = getTanzaniaNowParts();
+  const timestampIso = `${tz.dateStr} ${tz.timeStr} EAT`;
+  const payload = {
+    id,
+    action: params.action.slice(0, 120),
+    category: params.category,
+    details: params.details.slice(0, 500),
+    targetId: (params.targetId ?? '').slice(0, 128),
+    actorUid: params.actorUid.slice(0, 128),
+    actorName: params.actorName.slice(0, 120),
+    actorRole: params.actorRole.slice(0, 40),
+    timestampIso,
+    createdAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'activity_logs', id), payload);
+  } catch (err) {
+    console.warn('Activity log write skipped:', err);
+  }
+}
+
+/**
+ * Ensures the 8 official courses exist in Firestore without overwriting Admin customizations.
+ * Does NOT delete existing valid courses, and preserves any custom fee/duration already stored.
+ */
+export async function ensureOfficialCourses(actorUid: string): Promise<void> {
+  const path = 'courses';
+  try {
+    const snap = await getDocs(collection(db, path));
+    const existingMap = new Map(snap.docs.map((d) => [d.id, d.data() as Course]));
+    const missing = OFFICIAL_COURSES.filter((c) => !existingMap.has(c.id));
+    const batch = writeBatch(db);
+    let hasWrites = false;
+
+    missing.forEach((course) => {
+      batch.set(doc(db, path, course.id), {
+        ...course,
+        updatedAt: serverTimestamp(),
+        updatedBy: actorUid,
+      });
+      hasWrites = true;
+    });
+
+    const existingDriving = existingMap.get('basic-driving');
+    const officialDriving = OFFICIAL_COURSES.find((c) => c.id === 'basic-driving');
+    if (existingDriving && officialDriving) {
+      const needsFeeUpgrade = existingDriving.feeTzs === 320000;
+      const needsTheoryFee = existingDriving.theoryFeeTzs === undefined;
+      const needsPoliceFee = existingDriving.policeFeeTzs === undefined;
+      if (needsFeeUpgrade || needsTheoryFee || needsPoliceFee) {
+        batch.update(doc(db, path, 'basic-driving'), {
+          ...(needsFeeUpgrade ? { feeTzs: officialDriving.feeTzs, description: officialDriving.description } : {}),
+          ...(needsTheoryFee ? { theoryFeeTzs: officialDriving.theoryFeeTzs ?? 250000 } : {}),
+          ...(needsPoliceFee ? { policeFeeTzs: officialDriving.policeFeeTzs ?? 200000 } : {}),
+          updatedAt: serverTimestamp(),
+          updatedBy: actorUid,
+        });
+        hasWrites = true;
+      }
+    }
+
+    if (hasWrites) {
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function updateCourseDetails(
+  course: Omit<Course, 'updatedAt' | 'updatedBy'>,
+  actor: StaffMember
+): Promise<void> {
+  const path = `courses/${course.id}`;
+  try {
+    await setDoc(
+      doc(db, 'courses', course.id),
+      {
+        ...course,
+        updatedAt: serverTimestamp(),
+        updatedBy: actor.uid,
+      },
+      { merge: false }
+    );
+    await logActivity({
+      action: 'Updated Course Details',
+      category: 'course',
+      details: `${course.name} — Fee: TZS ${course.feeTzs.toLocaleString()}, Duration: ${course.durationLabel}, Status: ${course.status}`,
+      targetId: course.id,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Transaction-safe Student Registration with independent per-course yearly sequence (e.g. FW-BD-0001/YYYY, FW-WL-0001/YYYY).
+ * Each vocational course has its own counter so course registration numbers never collide with other courses or Outreach.
+ */
+export async function registerStudentWithTransaction(
+  input: {
+    fullName: string;
+    phone: string;
+    email: string;
+    gender: 'Male' | 'Female';
+    address: string;
+    educationLevel: string;
+    courseId: string;
+    courseName: string;
+    courseFeeTzs: number;
+    drivingOption?: DrivingOption | '';
+    enrollmentType: string;
+    drivingClasses: DrivingClass[];
+    status: StudentStatus;
+    registrationDate: string;
+    photoUrl: string;
+  },
+  actor: StaffMember
+): Promise<Student> {
+  const { year, month } = extractYearMonthFromDate(input.registrationDate);
+  const safeCourseKey = input.courseId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const counterId = `students_${safeCourseKey}_${year}`;
+  const regPrefix = getCourseRegPrefix(input.courseId);
+  const studentId = makeId('stu');
+  const counterRef = doc(db, 'counters', counterId);
+  const studentRef = doc(db, 'students', studentId);
+
+  let createdStudent: Student | null = null;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const counterSnap = await tx.get(counterRef);
+      const nextSeq = counterSnap.exists() ? (Number(counterSnap.data().lastSeq) || 0) + 1 : 1;
+      const padded = String(nextSeq).padStart(4, '0');
+      const registrationNumber = `${regPrefix}-${padded}/${year}`;
+
+      tx.set(counterRef, {
+        type: 'students',
+        year,
+        lastSeq: nextSeq,
+        updatedAt: serverTimestamp(),
+      });
+
+      const studentDoc = {
+        id: studentId,
+        registrationNumber,
+        registrationYear: year,
+        registrationMonth: month,
+        registrationDate: input.registrationDate,
+        fullName: input.fullName.trim(),
+        phone: input.phone.trim(),
+        email: input.email.trim(),
+        gender: input.gender,
+        address: input.address.trim(),
+        educationLevel: input.educationLevel,
+        courseId: input.courseId,
+        courseName: input.courseName,
+        courseFeeTzs: Number(input.courseFeeTzs),
+        drivingOption: (input.drivingOption || '') as DrivingOption | '',
+        enrollmentType: input.enrollmentType,
+        drivingClasses: Array.from(new Set(input.drivingClasses)),
+        status: input.status,
+        photoUrl: input.photoUrl || '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        createdByUid: actor.uid,
+        createdByName: actor.fullName,
+        updatedByUid: actor.uid,
+        updatedByName: actor.fullName,
+      };
+
+      tx.set(studentRef, studentDoc);
+      createdStudent = studentDoc;
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `students/${studentId}`);
+  }
+
+  if (!createdStudent) {
+    throw new Error('Failed to create student record.');
+  }
+
+  const finalStudent = createdStudent as Student;
+  await logActivity({
+    action: 'Registered Student',
+    category: 'student',
+    details: `${finalStudent.fullName} (${finalStudent.registrationNumber}) enrolled in ${finalStudent.courseName}${
+      finalStudent.drivingOption ? ` · ${finalStudent.drivingOption}` : ''
+    }${finalStudent.drivingClasses.length > 0 ? ` [Classes: ${finalStudent.drivingClasses.join(', ')}]` : ''}`,
+    targetId: finalStudent.id,
+    actorUid: actor.uid,
+    actorName: actor.fullName,
+    actorRole: actor.role,
+  });
+
+  return finalStudent;
+}
+
+export async function updateStudentRecord(
+  existing: Student,
+  updates: {
+    fullName: string;
+    phone: string;
+    email: string;
+    gender: 'Male' | 'Female';
+    address: string;
+    educationLevel: string;
+    courseId: string;
+    courseName: string;
+    courseFeeTzs: number;
+    drivingOption?: DrivingOption | '';
+    enrollmentType: string;
+    drivingClasses: DrivingClass[];
+    status: StudentStatus;
+    registrationDate: string;
+    photoUrl: string;
+  },
+  actor: StaffMember
+): Promise<void> {
+  const { year, month } = extractYearMonthFromDate(updates.registrationDate);
+  const path = `students/${existing.id}`;
+
+  try {
+    await updateDoc(doc(db, 'students', existing.id), {
+      registrationYear: year,
+      registrationMonth: month,
+      registrationDate: updates.registrationDate,
+      fullName: updates.fullName.trim(),
+      phone: updates.phone.trim(),
+      email: updates.email.trim(),
+      gender: updates.gender,
+      address: updates.address.trim(),
+      educationLevel: updates.educationLevel,
+      courseId: updates.courseId,
+      courseName: updates.courseName,
+      courseFeeTzs: Number(updates.courseFeeTzs),
+      drivingOption: updates.drivingOption || '',
+      enrollmentType: updates.enrollmentType,
+      drivingClasses: Array.from(new Set(updates.drivingClasses)),
+      status: updates.status,
+      photoUrl: updates.photoUrl || '',
+      updatedAt: serverTimestamp(),
+      updatedByUid: actor.uid,
+      updatedByName: actor.fullName,
+    });
+
+    await logActivity({
+      action: 'Updated Student Record',
+      category: 'student',
+      details: `Updated ${updates.fullName} (${existing.registrationNumber}) — Course: ${updates.courseName}, Classes: ${
+        updates.drivingClasses.length ? updates.drivingClasses.join(', ') : 'None'
+      }, Status: ${updates.status}`,
+      targetId: existing.id,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteStudentRecord(student: Student, actor: StaffMember): Promise<void> {
+  const path = `students/${student.id}`;
+  try {
+    await deleteDoc(doc(db, 'students', student.id));
+    await logActivity({
+      action: 'Deleted Student Record',
+      category: 'student',
+      details: `Deleted student ${student.fullName} (${student.registrationNumber}) from ${student.courseName}.`,
+      targetId: student.id,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Transaction-safe Outreach Program Registration with sequence FW-O0001/YYYY.
+ */
+export async function registerOutreachStudent(
+  input: {
+    fullName: string;
+    phone: string;
+    email: string;
+    gender: 'Male' | 'Female';
+    address: string;
+    trainingLocation: string;
+    trainingInstructor?: string;
+    programOption: OutreachOption;
+    drivingClasses: DrivingClass[];
+    status: 'Active' | 'Completed' | 'Deferred';
+    registrationDate: string;
+    notes: string;
+  },
+  actor: StaffMember
+): Promise<OutreachStudent> {
+  const { year, month } = extractYearMonthFromDate(input.registrationDate);
+  const optionMeta = OUTREACH_OPTIONS[input.programOption];
+  const counterId = `outreach_${year}`;
+  const outreachId = makeId('out');
+  const counterRef = doc(db, 'counters', counterId);
+  const outreachRef = doc(db, 'outreach_students', outreachId);
+
+  let created: OutreachStudent | null = null;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const counterSnap = await tx.get(counterRef);
+      const nextSeq = counterSnap.exists() ? (Number(counterSnap.data().lastSeq) || 0) + 1 : 1;
+      const padded = String(nextSeq).padStart(4, '0');
+      const registrationNumber = `FW-O${padded}/${year}`;
+
+      tx.set(counterRef, {
+        type: 'outreach',
+        year,
+        lastSeq: nextSeq,
+        updatedAt: serverTimestamp(),
+      });
+
+      const docData = {
+        id: outreachId,
+        registrationNumber,
+        registrationYear: year,
+        registrationMonth: month,
+        registrationDate: input.registrationDate,
+        fullName: input.fullName.trim(),
+        phone: input.phone.trim(),
+        email: input.email.trim(),
+        gender: input.gender,
+        address: input.address.trim(),
+        trainingLocation: input.trainingLocation.trim(),
+        trainingInstructor: (input.trainingInstructor || '').trim().slice(0, 120),
+        programOption: input.programOption,
+        feeTzs: optionMeta.feeTzs,
+        durationLabel: optionMeta.durationLabel,
+        drivingClasses: Array.from(new Set(input.drivingClasses)),
+        status: input.status,
+        notes: input.notes.trim(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        createdByUid: actor.uid,
+        createdByName: actor.fullName,
+        updatedByUid: actor.uid,
+        updatedByName: actor.fullName,
+      };
+
+      tx.set(outreachRef, docData);
+      created = docData;
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `outreach_students/${outreachId}`);
+  }
+
+  if (!created) throw new Error('Failed to register outreach student.');
+  const finalOutreach = created as OutreachStudent;
+
+  await logActivity({
+    action: 'Registered Outreach Participant',
+    category: 'outreach',
+    details: `${finalOutreach.fullName} (${finalOutreach.registrationNumber}) — ${finalOutreach.programOption} (TZS ${finalOutreach.feeTzs.toLocaleString()})`,
+    targetId: finalOutreach.id,
+    actorUid: actor.uid,
+    actorName: actor.fullName,
+    actorRole: actor.role,
+  });
+
+  return finalOutreach;
+}
+
+export async function updateOutreachStudent(
+  existing: OutreachStudent,
+  updates: {
+    fullName: string;
+    phone: string;
+    email: string;
+    gender: 'Male' | 'Female';
+    address: string;
+    trainingLocation: string;
+    trainingInstructor?: string;
+    programOption: OutreachOption;
+    drivingClasses: DrivingClass[];
+    status: 'Active' | 'Completed' | 'Deferred';
+    registrationDate: string;
+    notes: string;
+  },
+  actor: StaffMember
+): Promise<void> {
+  const { year, month } = extractYearMonthFromDate(updates.registrationDate);
+  const optionMeta = OUTREACH_OPTIONS[updates.programOption];
+  const path = `outreach_students/${existing.id}`;
+
+  try {
+    await updateDoc(doc(db, 'outreach_students', existing.id), {
+      registrationYear: year,
+      registrationMonth: month,
+      registrationDate: updates.registrationDate,
+      fullName: updates.fullName.trim(),
+      phone: updates.phone.trim(),
+      email: updates.email.trim(),
+      gender: updates.gender,
+      address: updates.address.trim(),
+      trainingLocation: updates.trainingLocation.trim(),
+      trainingInstructor: (updates.trainingInstructor || '').trim().slice(0, 120),
+      programOption: updates.programOption,
+      feeTzs: optionMeta.feeTzs,
+      durationLabel: optionMeta.durationLabel,
+      drivingClasses: Array.from(new Set(updates.drivingClasses)),
+      status: updates.status,
+      notes: updates.notes.trim(),
+      updatedAt: serverTimestamp(),
+      updatedByUid: actor.uid,
+      updatedByName: actor.fullName,
+    });
+
+    await logActivity({
+      action: 'Updated Outreach Participant',
+      category: 'outreach',
+      details: `Updated ${updates.fullName} (${existing.registrationNumber}) — ${updates.programOption}, Status: ${updates.status}`,
+      targetId: existing.id,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteOutreachStudent(outreach: OutreachStudent, actor: StaffMember): Promise<void> {
+  const path = `outreach_students/${outreach.id}`;
+  try {
+    await deleteDoc(doc(db, 'outreach_students', outreach.id));
+    await logActivity({
+      action: 'Deleted Outreach Participant',
+      category: 'outreach',
+      details: `Deleted outreach participant ${outreach.fullName} (${outreach.registrationNumber}).`,
+      targetId: outreach.id,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Transaction-safe Payment & Official Receipt issuance (FW-R0001/YYYY).
+ * Atomically increments annual receipt counter and writes both /payments/{id} and /receipts/{id}.
+ */
+export async function recordPaymentWithTransaction(
+  input: {
+    programType: 'vocational' | 'outreach';
+    studentId: string;
+    studentName: string;
+    registrationNumber: string;
+    courseOrProgram: string;
+    drivingClasses: DrivingClass[];
+    expectedFeeTzs: number;
+    previousPaidTzs: number;
+    previousDiscountTzs?: number;
+    amountPaidTzs: number;
+    discountTzs?: number;
+    paymentDate: string;
+    paymentMethod: string;
+    referenceCode: string;
+    notes: string;
+  },
+  actor: StaffMember
+): Promise<{ payment: Payment; receipt: Receipt }> {
+  const { year, month } = extractYearMonthFromDate(input.paymentDate);
+  const counterId = `receipts_${year}`;
+  const paymentId = makeId('pay');
+  const receiptId = makeId('rcpt');
+
+  const counterRef = doc(db, 'counters', counterId);
+  const paymentRef = doc(db, 'payments', paymentId);
+  const receiptRef = doc(db, 'receipts', receiptId);
+
+  const discount = Math.max(0, Number(input.discountTzs) || 0);
+  const prevDiscount = Math.max(0, Number(input.previousDiscountTzs) || 0);
+  const paidNow = Math.max(0, Number(input.amountPaidTzs) || 0);
+  const totalPaidToDate = input.previousPaidTzs + paidNow;
+  const totalDiscountToDate = prevDiscount + discount;
+  const balanceRemaining = Math.max(0, input.expectedFeeTzs - totalPaidToDate - totalDiscountToDate);
+
+  let result: { payment: Payment; receipt: Receipt } | null = null;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const counterSnap = await tx.get(counterRef);
+      const nextSeq = counterSnap.exists() ? (Number(counterSnap.data().lastSeq) || 0) + 1 : 1;
+      const padded = String(nextSeq).padStart(4, '0');
+      const receiptNumber = `FW-R${padded}/${year}`;
+
+      tx.set(counterRef, {
+        type: 'receipts',
+        year,
+        lastSeq: nextSeq,
+        updatedAt: serverTimestamp(),
+      });
+
+      const paymentDoc: Payment = {
+        id: paymentId,
+        receiptNumber,
+        paymentYear: year,
+        paymentMonth: month,
+        paymentDate: input.paymentDate,
+        programType: input.programType,
+        studentId: input.studentId,
+        studentName: input.studentName,
+        registrationNumber: input.registrationNumber,
+        courseOrProgram: input.courseOrProgram,
+        expectedFeeTzs: Number(input.expectedFeeTzs),
+        amountPaidTzs: paidNow,
+        discountTzs: discount,
+        paymentMethod: input.paymentMethod,
+        referenceCode: input.referenceCode.trim(),
+        notes: input.notes.trim(),
+        createdAt: serverTimestamp(),
+        recordedByUid: actor.uid,
+        recordedByName: actor.fullName,
+      };
+
+      const receiptDoc: Receipt = {
+        id: receiptId,
+        receiptNumber,
+        paymentId,
+        paymentYear: year,
+        paymentDate: input.paymentDate,
+        programType: input.programType,
+        studentId: input.studentId,
+        studentName: input.studentName,
+        registrationNumber: input.registrationNumber,
+        courseOrProgram: input.courseOrProgram,
+        drivingClasses: input.drivingClasses || [],
+        expectedFeeTzs: Number(input.expectedFeeTzs),
+        amountPaidTzs: paidNow,
+        discountTzs: discount,
+        totalPaidToDateTzs: totalPaidToDate,
+        balanceRemainingTzs: balanceRemaining,
+        paymentMethod: input.paymentMethod,
+        notes: input.notes.trim(),
+        issuedByUid: actor.uid,
+        issuedByName: actor.fullName,
+        createdAt: serverTimestamp(),
+      };
+
+      tx.set(paymentRef, paymentDoc);
+      tx.set(receiptRef, receiptDoc);
+      result = { payment: paymentDoc, receipt: receiptDoc };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `payments/${paymentId}`);
+  }
+
+  if (!result) throw new Error('Payment transaction failed.');
+  const finalResult = result as { payment: Payment; receipt: Receipt };
+
+  await logActivity({
+    action: 'Recorded Fee Payment & Issued Receipt',
+    category: 'payment',
+    details: `${finalResult.receipt.receiptNumber} — ${input.studentName} (${input.registrationNumber}) paid TZS ${paidNow.toLocaleString()}${
+      discount > 0 ? ` · Discount: TZS ${discount.toLocaleString()}` : ''
+    } via ${input.paymentMethod}. Balance: TZS ${balanceRemaining.toLocaleString()}`,
+    targetId: finalResult.payment.id,
+    actorUid: actor.uid,
+    actorName: actor.fullName,
+    actorRole: actor.role,
+  });
+
+  return finalResult;
+}
+
+export async function saveAttendanceBatch(
+  entries: {
+    studentId: string;
+    studentName: string;
+    registrationNumber: string;
+    courseId: string;
+    courseName: string;
+    date: string;
+    status: AttendanceStatus;
+    notes: string;
+    alreadyExists: boolean;
+  }[],
+  actor: StaffMember
+): Promise<void> {
+  if (entries.length === 0) return;
+  const batch = writeBatch(db);
+
+  entries.forEach((entry) => {
+    const { year, month } = extractYearMonthFromDate(entry.date);
+    const safeCourse = entry.courseId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeStudent = entry.studentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const id = `${entry.date}_${safeCourse}_${safeStudent}`;
+    const ref = doc(db, 'attendance', id);
+
+    if (entry.alreadyExists) {
+      batch.update(ref, {
+        status: entry.status,
+        notes: entry.notes.trim(),
+        markedByUid: actor.uid,
+        markedByName: actor.fullName,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(ref, {
+        id,
+        date: entry.date,
+        year,
+        month,
+        courseId: entry.courseId,
+        courseName: entry.courseName,
+        studentId: entry.studentId,
+        studentName: entry.studentName,
+        registrationNumber: entry.registrationNumber,
+        status: entry.status,
+        notes: entry.notes.trim(),
+        markedByUid: actor.uid,
+        markedByName: actor.fullName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
+
+  try {
+    await batch.commit();
+    await logActivity({
+      action: 'Saved Course Attendance',
+      category: 'attendance',
+      details: `${entries[0].courseName} on ${entries[0].date}: recorded ${entries.length} student attendance entries`,
+      targetId: `${entries[0].date}_${entries[0].courseId}`,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'attendance');
+  }
+}
+
+/**
+ * Staff account creation by Admin.
+ * Supports:
+ * 1) Creating a real Email/Password Firebase Auth user via secondary Auth app + writing /staff/{uid}
+ * 2) Pre-authorizing a Google Sign-In invite in /staff_invites/{key}
+ */
+export async function createStaffAccountByAdmin(
+  params: {
+    mode: 'email-password' | 'google-invite';
+    fullName: string;
+    email: string;
+    phone: string;
+    role: StaffRole;
+    status: StaffStatus;
+    assignedCourses: string[];
+    temporaryPassword?: string;
+    sendVerification?: boolean;
+  },
+  actor: StaffMember
+): Promise<{ uid?: string; inviteId?: string; message: string }> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+
+  if (params.mode === 'email-password') {
+    if (!params.temporaryPassword || params.temporaryPassword.length < 8) {
+      throw new Error('Temporary password must be at least 8 characters.');
+    }
+
+    const secondaryAuth = getSecondaryAuth();
+    let newUid = '';
+
+    try {
+      const cred = await createUserWithEmailAndPassword(secondaryAuth, normalizedEmail, params.temporaryPassword);
+      newUid = cred.user.uid;
+      if (params.sendVerification) {
+        try {
+          await sendEmailVerification(cred.user);
+        } catch {
+          // Non-fatal if verification email rate-limited
+        }
+      }
+      await signOut(secondaryAuth);
+    } catch (authErr) {
+      const msg = authErr instanceof Error ? authErr.message : String(authErr);
+      if (msg.includes('auth/operation-not-allowed')) {
+        throw new Error(
+          'Email/Password Sign-in is not yet enabled in Firebase Console. Enable Authentication > Sign-in method > Email/Password in your Firebase Console, OR switch to "Pre-Authorize Google Sign-In" mode.'
+        );
+      }
+      if (msg.includes('auth/email-already-in-use')) {
+        throw new Error(
+          'This email already has a Firebase Authentication account. Use "Pre-Authorize Google Sign-In" or have the user sign in so their UID can be linked.'
+        );
+      }
+      throw authErr;
+    }
+
+    try {
+      await setDoc(doc(db, 'staff', newUid), {
+        uid: newUid,
+        fullName: params.fullName.trim(),
+        email: normalizedEmail,
+        phone: params.phone.trim(),
+        role: params.role,
+        status: params.status,
+        assignedCourses: params.assignedCourses,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        createdBy: actor.uid,
+      });
+
+      if (isAdminOrManager(params.role)) {
+        await setDoc(doc(db, 'admins', newUid), {
+          uid: newUid,
+          email: normalizedEmail,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      await logActivity({
+        action: 'Created Staff Account',
+        category: 'staff',
+        details: `Created Email/Password account for ${params.fullName} (${normalizedEmail}) with role ${params.role} (${params.status})`,
+        targetId: newUid,
+        actorUid: actor.uid,
+        actorName: actor.fullName,
+        actorRole: actor.role,
+      });
+
+      return {
+        uid: newUid,
+        message: `Account created for ${params.fullName} (${params.role}). Share login credentials securely or trigger a password reset link.`,
+      };
+    } catch (dbErr) {
+      handleFirestoreError(dbErr, OperationType.CREATE, `staff/${newUid}`);
+    }
+  }
+
+  // Google Sign-In Pre-Authorization Invite
+  const inviteId = inviteKeyFromEmail(normalizedEmail);
+  try {
+    await setDoc(doc(db, 'staff_invites', inviteId), {
+      email: normalizedEmail,
+      fullName: params.fullName.trim(),
+      phone: params.phone.trim(),
+      role: params.role,
+      status: params.status === 'Active' ? 'Active' : 'Inactive',
+      assignedCourses: params.assignedCourses,
+      claimed: false,
+      claimedUid: '',
+      createdBy: actor.uid,
+      createdAt: serverTimestamp(),
+    });
+
+    await logActivity({
+      action: 'Created Staff Pre-Authorization',
+      category: 'staff',
+      details: `Pre-authorized ${params.fullName} (${normalizedEmail}) as ${params.role} for Google Sign-In`,
+      targetId: inviteId,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+
+    return {
+      inviteId,
+      message: `${params.fullName} (${normalizedEmail}) pre-authorized as ${params.role}. They can now sign in with Google using this email.`,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `staff_invites/${inviteId}`);
+  }
+}
+
+export async function updateStaffMemberByAdmin(
+  target: StaffMember,
+  updates: {
+    fullName: string;
+    phone: string;
+    role: StaffRole;
+    status: StaffStatus;
+    assignedCourses: string[];
+  },
+  actor: StaffMember
+): Promise<void> {
+  const path = `staff/${target.uid}`;
+  try {
+    await updateDoc(doc(db, 'staff', target.uid), {
+      fullName: updates.fullName.trim(),
+      phone: updates.phone.trim(),
+      role: updates.role,
+      status: updates.status,
+      assignedCourses: updates.assignedCourses,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (isAdminOrManager(updates.role) && updates.status === 'Active') {
+      const adminSnap = await getDoc(doc(db, 'admins', target.uid));
+      if (!adminSnap.exists()) {
+        await setDoc(doc(db, 'admins', target.uid), {
+          uid: target.uid,
+          email: target.email,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await logActivity({
+      action: 'Updated Staff Account',
+      category: 'staff',
+      details: `Updated ${updates.fullName} (${target.email}) — Role: ${updates.role}, Status: ${updates.status}`,
+      targetId: target.uid,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteStaffInvite(inviteId: string, email: string, actor: StaffMember): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'staff_invites', inviteId));
+    await logActivity({
+      action: 'Revoked Staff Invitation',
+      category: 'staff',
+      details: `Revoked pre-authorized invitation for ${email}`,
+      targetId: inviteId,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `staff_invites/${inviteId}`);
+  }
+}
+
+export async function triggerStaffPasswordReset(email: string, actor: StaffMember): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+  await logActivity({
+    action: 'Sent Password Reset Email',
+    category: 'staff',
+    details: `Triggered password reset email for ${email.trim()}`,
+    targetId: email.trim(),
+    actorUid: actor.uid,
+    actorName: actor.fullName,
+    actorRole: actor.role,
+  });
+}
+
+export const DEFAULT_SHARED_STAFF_SLOTS: SharedStaffSlot[] = [
+  { id: 'slot_super_admin', fullName: 'Super Admin', role: 'SuperAdmin', pinCode: '', status: 'Active' },
+  { id: 'slot_admin', fullName: 'Institute Admin', role: 'Admin', pinCode: '', status: 'Active' },
+  { id: 'slot_manager', fullName: 'Institute Manager', role: 'Manager', pinCode: '', status: 'Active' },
+  { id: 'slot_accountant', fullName: 'Institute Accountant', role: 'Accountant', pinCode: '', status: 'Active' },
+  { id: 'slot_registrar', fullName: 'Institute Registrar', role: 'Registrar', pinCode: '', status: 'Active' },
+  { id: 'slot_instructor', fullName: 'Lead Instructor', role: 'Instructor', pinCode: '', status: 'Active' },
+];
+
+export function normalizeSharedProfiles(raw?: SharedStaffSlot[] | null): SharedStaffSlot[] {
+  if (!Array.isArray(raw) || raw.length === 0) return DEFAULT_SHARED_STAFF_SLOTS;
+
+  const existing = [...raw];
+  const hasSuperAdmin = existing.some((s) => s.role === 'SuperAdmin');
+  const prevManager = existing.find((s) => s.role === 'Manager');
+  const prevAdmin = existing.find((s) => s.role === 'Admin');
+
+  const mapped = existing.map((s) => {
+    if (!hasSuperAdmin && s.role === 'Manager' && s.fullName === 'Super Admin / Manager') {
+      return { ...s, fullName: 'Institute Manager' };
+    }
+    if (!hasSuperAdmin && s.role === 'Admin' && (s.fullName === 'Super Admin / Manager' || s.fullName === 'Super Admin / Admin')) {
+      return { ...s, fullName: 'Institute Admin' };
+    }
+    return s;
+  });
+
+  if (!hasSuperAdmin) {
+    mapped.unshift({
+      id: 'slot_super_admin',
+      fullName: 'Super Admin',
+      role: 'SuperAdmin',
+      pinCode: prevManager?.pinCode || prevAdmin?.pinCode || '',
+      status: 'Active',
+    });
+  }
+
+  for (const def of DEFAULT_SHARED_STAFF_SLOTS) {
+    if (!mapped.some((s) => s.role === def.role)) {
+      mapped.push({ ...def });
+    }
+  }
+
+  const order: Record<StaffRole, number> = {
+    SuperAdmin: 0,
+    Admin: 1,
+    Manager: 2,
+    Accountant: 3,
+    Registrar: 4,
+    Instructor: 5,
+  };
+
+  return mapped.sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9));
+}
+
+export async function saveInstitutePortalSettings(
+  input: {
+    sharedModeEnabled: boolean;
+    sharedCollegeEmail: string;
+    sharedProfiles: SharedStaffSlot[];
+    logoDataUrl?: string;
+    phone?: string;
+    email?: string;
+  },
+  actor: StaffMember
+): Promise<void> {
+  const path = 'system_settings/institute';
+  try {
+    await setDoc(doc(db, 'system_settings', 'institute'), {
+      name: INSTITUTE_INFO.name,
+      location: INSTITUTE_INFO.location,
+      timezone: INSTITUTE_INFO.timezone,
+      phone: (input.phone ?? actor.phone ?? '').slice(0, 40),
+      email: (input.email ?? input.sharedCollegeEmail ?? actor.email ?? '').trim().toLowerCase().slice(0, 200),
+      logoDataUrl: (input.logoDataUrl ?? '').slice(0, 120000),
+      sharedModeEnabled: Boolean(input.sharedModeEnabled),
+      sharedCollegeEmail: input.sharedCollegeEmail.trim().toLowerCase().slice(0, 200),
+      sharedProfiles: input.sharedProfiles.slice(0, 15).map((s) => ({
+        id: s.id,
+        fullName: s.fullName.trim().slice(0, 120) || s.role,
+        role: s.role,
+        pinCode: s.pinCode.trim().slice(0, 32),
+        status: s.status === 'Inactive' ? 'Inactive' : 'Active',
+      })),
+      updatedAt: serverTimestamp(),
+      updatedBy: actor.uid,
+    });
+
+    await logActivity({
+      action: 'Updated Shared College Email Settings',
+      category: 'staff',
+      details: `Shared college login ${input.sharedModeEnabled ? 'enabled' : 'disabled'} for ${input.sharedCollegeEmail.trim().toLowerCase() || 'institute account'} (${input.sharedProfiles.length} role profiles).`,
+      targetId: 'institute',
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function getInstitutePortalSettings(): Promise<InstitutePortalSettings | null> {
+  try {
+    const snap = await getDoc(doc(db, 'system_settings', 'institute'));
+    if (!snap.exists()) return null;
+    return snap.data() as InstitutePortalSettings;
+  } catch {
+    return null;
+  }
+}
+
+export interface BackupBundle {
+  metadata: {
+    institute: string;
+    location: string;
+    exportedAt: string;
+    exportedBy: string;
+    version: string;
+    counts: Record<string, number>;
+  };
+  collections: {
+    courses: Record<string, unknown>[];
+    students: Record<string, unknown>[];
+    outreach_students: Record<string, unknown>[];
+    payments: Record<string, unknown>[];
+    receipts: Record<string, unknown>[];
+    attendance: Record<string, unknown>[];
+    counters: Record<string, unknown>[];
+    staff: Record<string, unknown>[];
+    activity_logs: Record<string, unknown>[];
+  };
+}
+
+function serializeDocs(docs: { id: string; data: () => Record<string, unknown> }[]): Record<string, unknown>[] {
+  return docs.map((d) => {
+    const raw = d.data();
+    const cleaned: Record<string, unknown> = { _docId: d.id };
+    Object.entries(raw).forEach(([k, v]) => {
+      if (v && typeof v === 'object' && 'toDate' in v && typeof (v as { toDate: () => Date }).toDate === 'function') {
+        cleaned[k] = (v as { toDate: () => Date }).toDate().toISOString();
+      } else {
+        cleaned[k] = v;
+      }
+    });
+    return cleaned;
+  });
+}
+
+export async function createFullSystemBackup(actor: StaffMember): Promise<BackupBundle> {
+  const tz = getTanzaniaNowParts();
+  const colNames = [
+    'courses',
+    'students',
+    'outreach_students',
+    'payments',
+    'receipts',
+    'attendance',
+    'counters',
+    'staff',
+    'activity_logs',
+  ] as const;
+
+  const collectionsData: Record<string, Record<string, unknown>[]> = {};
+  const counts: Record<string, number> = {};
+  let totalRecords = 0;
+
+  for (const name of colNames) {
+    try {
+      const snap = await getDocs(collection(db, name));
+      const rows = serializeDocs(snap.docs);
+      collectionsData[name] = rows;
+      counts[name] = rows.length;
+      totalRecords += rows.length;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, name);
+    }
+  }
+
+  const bundle: BackupBundle = {
+    metadata: {
+      institute: INSTITUTE_INFO.name,
+      location: INSTITUTE_INFO.location,
+      exportedAt: `${tz.dateStr} ${tz.timeStr} EAT`,
+      exportedBy: `${actor.fullName} (${actor.email})`,
+      version: '1.0',
+      counts,
+    },
+    collections: collectionsData as BackupBundle['collections'],
+  };
+
+  const backupId = makeId('bak');
+  const backupRecord: BackupRecord = {
+    id: backupId,
+    createdByUid: actor.uid,
+    createdByName: actor.fullName,
+    format: 'json',
+    recordCount: totalRecords,
+    summary: `Students: ${counts.students}, Outreach: ${counts.outreach_students}, Payments: ${counts.payments}, Attendance: ${counts.attendance}`,
+    createdAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'backups', backupId), backupRecord);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `backups/${backupId}`);
+  }
+
+  await logActivity({
+    action: 'Created System Data Backup',
+    category: 'backup',
+    details: `Exported ${totalRecords} records (${backupRecord.summary})`,
+    targetId: backupId,
+    actorUid: actor.uid,
+    actorName: actor.fullName,
+    actorRole: actor.role,
+  });
+
+  return bundle;
+}
+
+export async function restoreSystemBackup(
+  bundle: BackupBundle,
+  mode: 'missing-only' | 'upsert',
+  actor: StaffMember
+): Promise<{ restored: number; skipped: number; details: Record<string, number> }> {
+  const restorableCollections = ['courses', 'students', 'outreach_students', 'payments', 'receipts', 'attendance', 'counters'] as const;
+
+  let restored = 0;
+  let skipped = 0;
+  const details: Record<string, number> = {};
+
+  for (const colName of restorableCollections) {
+    const incomingRows = bundle.collections[colName] || [];
+    const existingSnap = await getDocs(collection(db, colName));
+    const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+    let colRestored = 0;
+
+    // Firestore batch max 500 writes
+    const chunks: Record<string, unknown>[][] = [];
+    for (let i = 0; i < incomingRows.length; i += 400) {
+      chunks.push(incomingRows.slice(i, i + 400));
+    }
+
+    for (const chunk of chunks) {
+      const batch = writeBatch(db);
+      let ops = 0;
+
+      for (const rawRow of chunk) {
+        const docId = String(rawRow._docId || rawRow.id || '');
+        if (!docId) {
+          skipped++;
+          continue;
+        }
+        const isExisting = existingIds.has(docId);
+        if (mode === 'missing-only' && isExisting) {
+          skipped++;
+          continue;
+        }
+
+        const clean: Record<string, unknown> = {};
+        Object.entries(rawRow).forEach(([k, v]) => {
+          if (k !== '_docId') clean[k] = v;
+        });
+
+        if (isExisting) {
+          // Preserve immutable fields on existing records
+          delete clean.createdAt;
+          delete clean.createdByUid;
+          delete clean.createdByName;
+          if (colName === 'courses') {
+            clean.updatedBy = actor.uid;
+            clean.updatedAt = serverTimestamp();
+          } else if (colName === 'students' || colName === 'outreach_students') {
+            clean.updatedByUid = actor.uid;
+            clean.updatedByName = actor.fullName;
+            clean.updatedAt = serverTimestamp();
+          } else if (colName === 'attendance') {
+            clean.markedByUid = actor.uid;
+            clean.updatedAt = serverTimestamp();
+          } else if (colName === 'counters') {
+            clean.updatedAt = serverTimestamp();
+          }
+          batch.update(doc(db, colName, docId), clean);
+        } else {
+          if (colName !== 'courses') {
+            clean.createdAt = serverTimestamp();
+          }
+          if (colName === 'courses' || colName === 'counters' || colName === 'students' || colName === 'outreach_students' || colName === 'attendance') {
+            clean.updatedAt = serverTimestamp();
+          }
+          if (colName === 'courses') {
+            clean.updatedBy = actor.uid;
+          }
+          if (colName === 'students' || colName === 'outreach_students') {
+            clean.createdByUid = actor.uid;
+            clean.createdByName = actor.fullName;
+            clean.updatedByUid = actor.uid;
+            clean.updatedByName = actor.fullName;
+          }
+          if (colName === 'payments') {
+            clean.recordedByUid = actor.uid;
+          }
+          if (colName === 'receipts') {
+            clean.issuedByUid = actor.uid;
+          }
+          if (colName === 'attendance') {
+            clean.markedByUid = actor.uid;
+          }
+          batch.set(doc(db, colName, docId), clean);
+        }
+        ops++;
+        colRestored++;
+        restored++;
+      }
+
+      if (ops > 0) {
+        await batch.commit();
+      }
+    }
+
+    details[colName] = colRestored;
+  }
+
+  await logActivity({
+    action: 'Restored System Backup',
+    category: 'backup',
+    details: `Mode: ${mode}. Restored ${restored} records, skipped ${skipped} existing records.`,
+    targetId: 'restore',
+    actorUid: actor.uid,
+    actorName: actor.fullName,
+    actorRole: actor.role,
+  });
+
+  return { restored, skipped, details };
+}
+
+export interface ParsedSpreadsheetStudent {
+  registrationNumber?: string;
+  registrationDate?: string;
+  fullName: string;
+  phone: string;
+  email?: string;
+  gender?: string;
+  address?: string;
+  educationLevel?: string;
+  courseName?: string;
+  drivingOption?: string;
+  drivingClasses?: string;
+  feeTzs?: number;
+  status?: string;
+}
+
+function normalizeDateString(raw: unknown, fallbackDate: string): string {
+  const s = String(raw ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const slashMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (slashMatch) {
+    const [, a, b, y] = slashMatch;
+    const m = Number(b) <= 12 ? b.padStart(2, '0') : a.padStart(2, '0');
+    const d = Number(b) <= 12 ? a.padStart(2, '0') : b.padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return fallbackDate;
+}
+
+export async function importStudentsFromSpreadsheet(
+  rows: ParsedSpreadsheetStudent[],
+  actor: StaffMember
+): Promise<{ imported: number; skipped: number }> {
+  const tz = getTanzaniaNowParts();
+  const existingSnap = await getDocs(collection(db, 'students'));
+  const existingRegNos = new Set<string>();
+  const maxSeqByCourseYear = new Map<string, { courseId: string; year: number; seq: number }>();
+
+  existingSnap.docs.forEach((d) => {
+    const data = d.data() as Student;
+    if (data.registrationNumber) {
+      existingRegNos.add(data.registrationNumber.trim().toUpperCase());
+      const mNew = data.registrationNumber.match(/^FW-[A-Z0-9]{2,8}-(\d{4})\/(\d{4})$/);
+      if (mNew && data.courseId) {
+        const seq = Number(mNew[1]);
+        const yr = Number(mNew[2]);
+        const key = `${data.courseId}_${yr}`;
+        const prev = maxSeqByCourseYear.get(key)?.seq || 0;
+        maxSeqByCourseYear.set(key, { courseId: data.courseId, year: yr, seq: Math.max(prev, seq) });
+      }
+    }
+  });
+
+  const validDriving = new Set<DrivingClass>(['A', 'A2', 'B', 'D']);
+  let imported = 0;
+  let skipped = 0;
+  const toCreate: Student[] = [];
+
+  rows.forEach((raw, idx) => {
+    const fullName = String(raw.fullName || '').trim().slice(0, 120);
+    if (fullName.length < 2) {
+      skipped++;
+      return;
+    }
+
+    const regDate = normalizeDateString(raw.registrationDate, tz.dateStr);
+    const { year, month } = extractYearMonthFromDate(regDate);
+    const safeYear = year >= 2020 && year <= 2100 ? year : tz.year;
+    const safeMonth = month >= 1 && month <= 12 ? month : tz.month;
+
+    const courseQuery = String(raw.courseName || '').trim().toLowerCase();
+    const matchedCourse =
+      OFFICIAL_COURSES.find(
+        (c) => c.name.toLowerCase() === courseQuery || c.id.toLowerCase() === courseQuery || c.code.toLowerCase() === courseQuery
+      ) ||
+      OFFICIAL_COURSES.find((c) => courseQuery && c.name.toLowerCase().includes(courseQuery)) ||
+      OFFICIAL_COURSES[0];
+
+    let regNo = String(raw.registrationNumber || '').trim().toUpperCase();
+    const isValidExistingFormat = /^FW-(S\d{4}|[A-Z0-9]{2,8}-\d{4})\/\d{4}$/.test(regNo);
+    if (!isValidExistingFormat) {
+      const key = `${matchedCourse.id}_${safeYear}`;
+      const nextSeq = (maxSeqByCourseYear.get(key)?.seq || 0) + 1;
+      maxSeqByCourseYear.set(key, { courseId: matchedCourse.id, year: safeYear, seq: nextSeq });
+      regNo = `${getCourseRegPrefix(matchedCourse.id, matchedCourse.code)}-${String(nextSeq).padStart(4, '0')}/${safeYear}`;
+    } else if (existingRegNos.has(regNo)) {
+      skipped++;
+      return;
+    }
+    existingRegNos.add(regNo);
+
+    const phoneRaw = String(raw.phone || '').trim().slice(0, 40);
+    const phone = phoneRaw.length >= 5 ? phoneRaw : '0000000000';
+
+    const gender: 'Male' | 'Female' = String(raw.gender || '').trim().toLowerCase().startsWith('f') ? 'Female' : 'Male';
+    const rawStatus = String(raw.status || '').trim();
+    const status: StudentStatus =
+      rawStatus === 'Completed' || rawStatus === 'Deferred' || rawStatus === 'Suspended' ? rawStatus : 'Active';
+
+    const classes = String(raw.drivingClasses || '')
+      .split(/[,;\s]+/)
+      .map((x) => x.trim().toUpperCase() as DrivingClass)
+      .filter((x) => validDriving.has(x));
+
+    const optRaw = String(raw.drivingOption || '').trim().toLowerCase();
+    const drivingOption: DrivingOption | '' = optRaw.includes('police')
+      ? 'Police Certificate Update'
+      : optRaw === 'theory only'
+      ? 'Theory only'
+      : optRaw.includes('practical')
+      ? 'Theory and practical'
+      : '';
+
+    const parsedFee = Number(raw.feeTzs);
+    const courseFeeTzs =
+      !Number.isNaN(parsedFee) && parsedFee > 0 && parsedFee <= 50000000
+        ? parsedFee
+        : drivingOption === 'Police Certificate Update' && matchedCourse.policeFeeTzs !== undefined
+        ? matchedCourse.policeFeeTzs
+        : drivingOption === 'Theory only' && matchedCourse.theoryFeeTzs !== undefined
+        ? matchedCourse.theoryFeeTzs
+        : matchedCourse.feeTzs;
+
+    const studentId = `stu_imp_${Date.now()}_${idx}`;
+    toCreate.push({
+      id: studentId,
+      registrationNumber: regNo,
+      registrationYear: safeYear,
+      registrationMonth: safeMonth,
+      registrationDate: regDate,
+      fullName,
+      phone,
+      email: String(raw.email || '').trim().slice(0, 200),
+      gender,
+      address: String(raw.address || 'Mwanza - Kisesa').trim().slice(0, 200),
+      educationLevel: String(raw.educationLevel || 'Ordinary Level').trim().slice(0, 60),
+      courseId: matchedCourse.id,
+      courseName: matchedCourse.name,
+      courseFeeTzs,
+      drivingOption,
+      enrollmentType: 'Full-Time (Regular)',
+      drivingClasses: Array.from(new Set(classes)),
+      status,
+      photoUrl: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      createdByUid: actor.uid,
+      createdByName: actor.fullName,
+      updatedByUid: actor.uid,
+      updatedByName: actor.fullName,
+    });
+  });
+
+  for (let i = 0; i < toCreate.length; i += 400) {
+    const batch = writeBatch(db);
+    toCreate.slice(i, i + 400).forEach((stu) => {
+      batch.set(doc(db, 'students', stu.id), stu);
+      imported++;
+    });
+    await batch.commit();
+  }
+
+  for (const { courseId, year, seq } of maxSeqByCourseYear.values()) {
+    const safeCourseKey = courseId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const counterRef = doc(db, 'counters', `students_${safeCourseKey}_${year}`);
+    const snap = await getDoc(counterRef);
+    const prev = snap.exists() ? Number(snap.data().lastSeq) || 0 : 0;
+    if (seq > prev) {
+      await setDoc(counterRef, {
+        type: 'students',
+        year,
+        lastSeq: seq,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+
+  await logActivity({
+    action: 'Imported Students from Spreadsheet',
+    category: 'backup',
+    details: `Imported ${imported} students from Excel/CSV (${skipped} skipped).`,
+    targetId: 'import_students',
+    actorUid: actor.uid,
+    actorName: actor.fullName,
+    actorRole: actor.role,
+  });
+
+  return { imported, skipped };
+}
