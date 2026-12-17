@@ -32,6 +32,7 @@ import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
 import { db } from '../lib/firebase';
 import {
+  applyCommonPasswordToRegularStaff,
   createFullSystemBackup,
   createStaffAccountByAdmin,
   deleteStaffInvite,
@@ -74,6 +75,13 @@ export function StaffManagementView({
     reloadPortalSettings,
   } = useAuth();
   const hasPasswordProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'password'));
+  const hasGoogleProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'google.com'));
+  const isPreviewHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname.endsWith('.run.app') ||
+      window.location.hostname.endsWith('.firebaseapp.com') ||
+      window.location.hostname.endsWith('.web.app'));
+  const canGoogleReauth = hasGoogleProvider && isPreviewHost;
   const { staffList, staffInvites, courses } = useData();
 
   const [showAdd, setShowAdd] = useState(false);
@@ -99,6 +107,7 @@ export function StaffManagementView({
   const [ownCurrentPwd, setOwnCurrentPwd] = useState('');
   const [ownNewPwd, setOwnNewPwd] = useState('');
   const [ownConfirmPwd, setOwnConfirmPwd] = useState('');
+  const [showOwnNewPwd, setShowOwnNewPwd] = useState(false);
   const [savingOwnPwd, setSavingOwnPwd] = useState(false);
 
   // Super Admin Shared Password state
@@ -106,6 +115,14 @@ export function StaffManagementView({
   const [confirmSharedPassword, setConfirmSharedPassword] = useState('');
   const [showSharedPwd, setShowSharedPwd] = useState(false);
   const [savingSharedPwd, setSavingSharedPwd] = useState(false);
+
+  // Common Password for all regular staff (excluding SuperAdmin & Admin)
+  const [commonStaffPwd, setCommonStaffPwd] = useState('');
+  const [confirmCommonStaffPwd, setConfirmCommonStaffPwd] = useState('');
+  const [showCommonStaffPwd, setShowCommonStaffPwd] = useState(false);
+  const [savingCommonStaffPwd, setSavingCommonStaffPwd] = useState(false);
+  const [commonStaffProgress, setCommonStaffProgress] = useState<string | null>(null);
+  const [sessionCommonStaffPwd, setSessionCommonStaffPwd] = useState('');
 
   // Super Admin reset staff personal password state
   const [resetStaffPassword, setResetStaffPassword] = useState('');
@@ -126,6 +143,14 @@ export function StaffManagementView({
   const assignableRoles = useMemo(
     () => (isSuperAdmin ? ALL_ROLES : ALL_ROLES.filter((r) => r !== 'SuperAdmin')),
     [isSuperAdmin]
+  );
+  const regularStaffCount = useMemo(
+    () => staffList.filter((m) => m.role !== 'SuperAdmin' && m.role !== 'Admin' && m.uid !== staffProfile?.uid).length,
+    [staffList, staffProfile?.uid]
+  );
+  const protectedAdminCount = useMemo(
+    () => staffList.filter((m) => m.role === 'SuperAdmin' || m.role === 'Admin').length,
+    [staffList]
   );
 
   useEffect(() => {
@@ -222,6 +247,65 @@ export function StaffManagementView({
       setError(err instanceof Error ? err.message : 'Imeshindikana kubadilisha Shared Password.');
     } finally {
       setSavingSharedPwd(false);
+    }
+  };
+
+  const handleSaveCommonStaffPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    if (!isSuperAdmin) {
+      setError('Ni Super Admin pekee anayeweza kuweka Common Staff Password.');
+      return;
+    }
+    if (commonStaffPwd.length < 8) {
+      setError('Common Staff Password lazima iwe na angalau herufi 8.');
+      return;
+    }
+    if (commonStaffPwd !== confirmCommonStaffPwd) {
+      setError('Common Staff Password na uthibitisho wake hazilingani.');
+      return;
+    }
+
+    setSessionCommonStaffPwd(commonStaffPwd);
+
+    if (regularStaffCount === 0) {
+      setCommonStaffPwd('');
+      setConfirmCommonStaffPwd('');
+      setMessage(
+        'Common Staff Password imehifadhiwa kwa staff wapya watakaoongezwa (bado hakuna Manager, Accountant, Registrar, au Instructor aliyesajiliwa). Super Admin na Admin hawajabadilishwa.'
+      );
+      return;
+    }
+
+    setSavingCommonStaffPwd(true);
+    setCommonStaffProgress(`Inaanza (0/${regularStaffCount})...`);
+    try {
+      const res = await applyCommonPasswordToRegularStaff({
+        commonPassword: commonStaffPwd,
+        staffMembers: staffList,
+        actor: staffProfile,
+        onProgress: (completed, total, staffName) => {
+          setCommonStaffProgress(`Inasasisha (${completed}/${total}): ${staffName}`);
+        },
+      });
+      setCommonStaffPwd('');
+      setConfirmCommonStaffPwd('');
+      if (res.failed.length === 0) {
+        setMessage(
+          `Common Staff Password imewashwa kwa staff ${res.updatedCount} (Manager, Accountant, Registrar, Instructor). Akaunti ${res.skippedAdmins} za Super Admin & Admin zimebaki na password zake binafsi.`
+        );
+      } else {
+        setMessage(
+          `Staff ${res.updatedCount} wamesasishwa; ${res.failed.length} walishindwa (${res.failed.map((f) => f.name).join(', ')}).`
+        );
+        setError(res.failed.map((f) => `${f.name}: ${f.reason}`).join(' | '));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Imeshindikana kuweka Common Staff Password.');
+    } finally {
+      setSavingCommonStaffPwd(false);
+      setCommonStaffProgress(null);
     }
   };
 
@@ -488,7 +572,11 @@ export function StaffManagementView({
                 Change My Personal Staff Password ({staffProfile.staffId || staffProfile.email})
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Badilisha password yako binafsi unayotumia kuingia na Staff ID yako.
+                {!hasPasswordProvider
+                  ? 'Weka password yako binafsi kwa mara ya kwanza ili uweze kuingia na Staff ID yako kwenye kifaa chochote.'
+                  : canGoogleReauth
+                  ? 'Badilisha password yako binafsi. Kama umesahau ya sasa, acha Current Password wazi ili kuthibitisha kwa Google.'
+                  : 'Badilisha password yako binafsi unayotumia kuingia na Staff ID yako.'}
               </p>
             </div>
             <button
@@ -502,33 +590,44 @@ export function StaffManagementView({
           <div className={`grid grid-cols-1 ${hasPasswordProvider ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-4`}>
             {hasPasswordProvider && (
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Current Password *</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {canGoogleReauth ? 'Current Password (hiari kwa Google)' : 'Current Password *'}
+                </label>
                 <input
-                  type="password"
-                  required
+                  type={showOwnNewPwd ? 'text' : 'password'}
+                  required={!canGoogleReauth}
                   value={ownCurrentPwd}
                   onChange={(e) => setOwnCurrentPwd(e.target.value)}
-                  placeholder="Password yako ya sasa"
+                  placeholder={canGoogleReauth ? 'Weka au acha wazi (Google)' : 'Password yako ya sasa'}
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                 />
               </div>
             )}
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">New Staff Password (min 8) *</label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={ownNewPwd}
-                onChange={(e) => setOwnNewPwd(e.target.value)}
-                placeholder="Password mpya"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-              />
+              <div className="relative">
+                <input
+                  type={showOwnNewPwd ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  value={ownNewPwd}
+                  onChange={(e) => setOwnNewPwd(e.target.value)}
+                  placeholder="Password mpya"
+                  className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowOwnNewPwd((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showOwnNewPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Confirm New Password *</label>
               <input
-                type="password"
+                type={showOwnNewPwd ? 'text' : 'password'}
                 required
                 minLength={8}
                 value={ownConfirmPwd}
@@ -660,6 +759,82 @@ export function StaffManagementView({
         </form>
       )}
 
+      {/* Super Admin ONLY: One Common Staff Password for Regular Staff (Excludes SuperAdmin & Admin) */}
+      {isSuperAdmin && (
+        <form onSubmit={handleSaveCommonStaffPassword} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-200">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-slate-800" />
+                Common Staff Password (Kwa Staff Wote Isipokuwa Super Admin &amp; Admin)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Weka password moja ya staff itakayotumika na wafanyakazi wote wa kawaida (<strong>Manager, Accountant, Registrar, Instructor</strong>). Akaunti za <strong>Super Admin</strong> na <strong>Admin</strong> haziguswi na zitaendelea kutumia password zao binafsi.
+              </p>
+            </div>
+            <span className="text-xs font-semibold px-3 py-1.5 rounded-lg border bg-slate-50 border-slate-200 text-slate-700 shrink-0">
+              Staff: {regularStaffCount} · Protected (SuperAdmin/Admin): {protectedAdminCount}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Common Staff Password (min 8 chars) *
+              </label>
+              <div className="relative">
+                <input
+                  type={showCommonStaffPwd ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  value={commonStaffPwd}
+                  onChange={(e) => setCommonStaffPwd(e.target.value)}
+                  placeholder="Andika password moja ya staff wote"
+                  className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCommonStaffPwd((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showCommonStaffPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Confirm Common Staff Password *
+              </label>
+              <input
+                type={showCommonStaffPwd ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={confirmCommonStaffPwd}
+                onChange={(e) => setConfirmCommonStaffPwd(e.target.value)}
+                placeholder="Rudia common staff password"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <p className="text-[11px] text-slate-600">
+              {commonStaffProgress
+                ? commonStaffProgress
+                : 'Kila staff ataingia na Staff ID yake + Common Password hii + Shared Password ya Chuo. Super Admin & Admin wanabaki na password zao za siri.'}
+            </p>
+            <button
+              type="submit"
+              disabled={savingCommonStaffPwd}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:opacity-60 cursor-pointer shrink-0"
+            >
+              <KeyRound className="w-4 h-4" />
+              {savingCommonStaffPwd ? 'Inasasisha Staff...' : 'Set One Password for All Staff'}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Official Institute Logo Upload (Synced Across All Devices) */}
       <form onSubmit={handleSaveLogoSettings} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -780,7 +955,20 @@ export function StaffManagementView({
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Personal Staff Password (min 8) *</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-medium text-slate-700">
+                  Personal Staff Password (min 8) *
+                </label>
+                {sessionCommonStaffPwd && role !== 'SuperAdmin' && role !== 'Admin' && (
+                  <button
+                    type="button"
+                    onClick={() => setPersonalPassword(sessionCommonStaffPwd)}
+                    className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                  >
+                    Tumia Common Password
+                  </button>
+                )}
+              </div>
               <div className="relative">
                 <input
                   type={showPersonalPassword ? 'text' : 'password'}
@@ -788,7 +976,11 @@ export function StaffManagementView({
                   minLength={8}
                   value={personalPassword}
                   onChange={(e) => setPersonalPassword(e.target.value)}
-                  placeholder="Password binafsi ya staff"
+                  placeholder={
+                    role === 'SuperAdmin' || role === 'Admin'
+                      ? 'Password binafsi ya kipekee'
+                      : 'Password ya staff (au Common Password)'
+                  }
                   className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                 />
                 <button
@@ -1706,15 +1898,26 @@ export function BackupRestoreView() {
 }
 
 export function ProfileView() {
-  const { staffProfile, changeOwnPassword, refreshProfile } = useAuth();
+  const { firebaseUser, staffProfile, changeOwnPassword, refreshProfile } = useAuth();
+  const hasPasswordProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'password'));
+  const hasGoogleProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'google.com'));
+  const isPreviewHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname.endsWith('.run.app') ||
+      window.location.hostname.endsWith('.firebaseapp.com') ||
+      window.location.hostname.endsWith('.web.app'));
+  const canGoogleReauth = hasGoogleProvider && isPreviewHost;
+
   const [fullName, setFullName] = useState(staffProfile?.fullName || '');
   const [phone, setPhone] = useState(staffProfile?.phone || '');
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [profileErr, setProfileErr] = useState<string | null>(null);
 
   const [currentPwd, setCurrentPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
   const [confirmPwd, setConfirmPwd] = useState('');
+  const [showPwdFields, setShowPwdFields] = useState(false);
   const [changingPwd, setChangingPwd] = useState(false);
   const [pwdMsg, setPwdMsg] = useState<string | null>(null);
   const [pwdErr, setPwdErr] = useState<string | null>(null);
@@ -1731,6 +1934,7 @@ export function ProfileView() {
     e.preventDefault();
     setSaving(true);
     setMsg(null);
+    setProfileErr(null);
     try {
       await updateDoc(doc(db, 'staff', staffProfile.uid), {
         fullName: fullName.trim(),
@@ -1748,6 +1952,8 @@ export function ProfileView() {
       });
       await refreshProfile();
       setMsg('Profile updated.');
+    } catch (err) {
+      setProfileErr(err instanceof Error ? err.message : 'Imeshindikana kuhifadhi taarifa za profile.');
     } finally {
       setSaving(false);
     }
@@ -1826,6 +2032,7 @@ export function ProfileView() {
           />
         </div>
 
+        {profileErr && <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">{profileErr}</div>}
         {msg && <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">{msg}</div>}
 
         <div className="flex justify-end pt-2">
@@ -1848,40 +2055,60 @@ export function ProfileView() {
             Change My Personal Password
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Badilisha password yako binafsi ya kuingia kwenye mfumo.
+            {!hasPasswordProvider
+              ? 'Weka password yako binafsi kwa mara ya kwanza ili kuingia na Staff ID yako.'
+              : canGoogleReauth
+              ? 'Badilisha password yako binafsi. Kama umesahau ya sasa, acha Current Password wazi ili kuthibitisha kwa Google.'
+              : 'Badilisha password yako binafsi ya kuingia kwenye mfumo.'}
           </p>
         </div>
 
-        <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Current Password *</label>
-          <input
-            type="password"
-            required
-            value={currentPwd}
-            onChange={(e) => setCurrentPwd(e.target.value)}
-            className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-          />
-        </div>
+        {hasPasswordProvider && (
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              {canGoogleReauth ? 'Current Password (hiari kwa Google)' : 'Current Password *'}
+            </label>
+            <input
+              type={showPwdFields ? 'text' : 'password'}
+              required={!canGoogleReauth}
+              value={currentPwd}
+              onChange={(e) => setCurrentPwd(e.target.value)}
+              placeholder={canGoogleReauth ? 'Weka au acha wazi (Google)' : 'Password yako ya sasa'}
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+        )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">New Password (min 8) *</label>
-            <input
-              type="password"
-              required
-              minLength={8}
-              value={newPwd}
-              onChange={(e) => setNewPwd(e.target.value)}
-              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-            />
+            <div className="relative">
+              <input
+                type={showPwdFields ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={newPwd}
+                onChange={(e) => setNewPwd(e.target.value)}
+                placeholder="Password mpya"
+                className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPwdFields((v) => !v)}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                {showPwdFields ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Confirm New Password *</label>
             <input
-              type="password"
+              type={showPwdFields ? 'text' : 'password'}
               required
               minLength={8}
               value={confirmPwd}
               onChange={(e) => setConfirmPwd(e.target.value)}
+              placeholder="Rudia password mpya"
               className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
             />
           </div>

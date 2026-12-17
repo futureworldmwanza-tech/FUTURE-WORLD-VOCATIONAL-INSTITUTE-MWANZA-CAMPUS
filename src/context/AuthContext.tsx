@@ -7,6 +7,7 @@ import {
   linkWithCredential,
   onAuthStateChanged,
   reauthenticateWithCredential,
+  reauthenticateWithPopup,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -123,6 +124,14 @@ function formatAuthErrorMessage(err: unknown): string {
       return 'Domain ya ukurasa huu haijaongezwa kwenye Firebase Console (Project gen-lang-client-0746467578 -> Authentication -> Settings -> Authorized domains). Unaweza pia kutumia tab ya "Set Super Admin" au kuingia kwa Staff ID + Password + Shared Password.';
     case 'auth/popup-blocked':
       return 'Browser imezuia dirisha la Google (popup-blocked). Ruhusu popups kwenye browser yako kisha jaribu tena, au tumia tab ya "Set Super Admin".';
+    case 'auth/popup-closed-by-user':
+      return 'Dirisha la Google limefungwa kabla halijakamilika. Jaribu tena.';
+    case 'auth/requires-recent-login':
+      return 'Kwa usalama wa akaunti, thibitisha kuingia upya (au ruhusu dirisha la Google) kisha jaribu tena.';
+    case 'auth/provider-already-linked':
+      return 'Akaunti hii tayari ina password. Ingiza password yako ya sasa ili kuibadilisha.';
+    case 'auth/credential-already-in-use':
+      return 'Taarifa hizi tayari zimetumika kwenye akaunti nyingine.';
     case 'auth/operation-not-allowed':
       return 'Email/Password sign-in imezimwa kwenye Firebase Console. Washa Authentication > Sign-in method > Email/Password kwenye Firebase Console.';
     case 'auth/invalid-email':
@@ -915,36 +924,105 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const changeOwnPassword = useCallback(
     async (currentPassword: string, newPassword: string) => {
-      if (!auth.currentUser || !auth.currentUser.email) {
+      const user = auth.currentUser;
+      if (!user || !user.email) {
         throw new Error('Hakuna kikao hai cha mtumiaji.');
       }
       if (!newPassword || newPassword.length < 8) {
         throw new Error('Password mpya lazima iwe na angalau herufi 8.');
       }
-      const hasPasswordProvider = auth.currentUser.providerData.some((p) => p.providerId === 'password');
-      if (!hasPasswordProvider) {
-        await linkWithCredential(
-          auth.currentUser,
-          EmailAuthProvider.credential(auth.currentUser.email, newPassword)
-        );
-      } else {
-        if (!currentPassword) {
+
+      const email = user.email;
+      const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
+      const hasGoogleProvider = user.providerData.some((p) => p.providerId === 'google.com');
+
+      const reauthWithGoogle = async () => {
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({ login_hint: email });
+        await reauthenticateWithPopup(user, provider, browserPopupRedirectResolver);
+      };
+
+      try {
+        if (!hasPasswordProvider) {
+          const newCred = EmailAuthProvider.credential(email, newPassword);
+          try {
+            await linkWithCredential(user, newCred);
+          } catch (linkErr) {
+            const code = extractAuthErrorCode(linkErr);
+            if (code === 'auth/requires-recent-login' && hasGoogleProvider) {
+              await reauthWithGoogle();
+              await linkWithCredential(user, newCred);
+            } else if (code === 'auth/provider-already-linked') {
+              try {
+                await updatePassword(user, newPassword);
+              } catch (updErr) {
+                if (extractAuthErrorCode(updErr) === 'auth/requires-recent-login' && hasGoogleProvider) {
+                  await reauthWithGoogle();
+                  await updatePassword(user, newPassword);
+                } else {
+                  throw updErr;
+                }
+              }
+            } else {
+              throw linkErr;
+            }
+          }
+        } else if (currentPassword.trim()) {
+          const cred = EmailAuthProvider.credential(email, currentPassword);
+          try {
+            await reauthenticateWithCredential(user, cred);
+          } catch (reauthErr) {
+            const code = extractAuthErrorCode(reauthErr);
+            if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
+              throw new Error('Password ya sasa uliyoingiza si sahihi.');
+            }
+            throw reauthErr;
+          }
+          try {
+            await updatePassword(user, newPassword);
+          } catch (updErr) {
+            if (extractAuthErrorCode(updErr) === 'auth/requires-recent-login') {
+              await reauthenticateWithCredential(user, cred);
+              await updatePassword(user, newPassword);
+            } else {
+              throw updErr;
+            }
+          }
+        } else if (hasGoogleProvider) {
+          await reauthWithGoogle();
+          await updatePassword(user, newPassword);
+        } else {
           throw new Error('Weka password yako ya sasa.');
         }
-        const cred = EmailAuthProvider.credential(auth.currentUser.email, currentPassword);
-        await reauthenticateWithCredential(auth.currentUser, cred);
-        await updatePassword(auth.currentUser, newPassword);
-      }
-      if (accountProfile) {
-        await logActivity({
-          action: 'Changed Own Password',
-          category: 'auth',
-          details: `${accountProfile.fullName} (${accountProfile.staffId || accountProfile.email}) updated their personal password.`,
-          targetId: accountProfile.uid,
-          actorUid: accountProfile.uid,
-          actorName: accountProfile.fullName,
-          actorRole: accountProfile.role,
-        });
+
+        try {
+          await user.reload();
+          setFirebaseUser(auth.currentUser);
+        } catch {
+          // non-fatal reload
+        }
+
+        if (accountProfile) {
+          try {
+            await logActivity({
+              action: 'Changed Own Password',
+              category: 'auth',
+              details: `${accountProfile.fullName} (${accountProfile.staffId || accountProfile.email}) updated their personal password.`,
+              targetId: accountProfile.uid,
+              actorUid: accountProfile.uid,
+              actorName: accountProfile.fullName,
+              actorRole: accountProfile.role,
+            });
+          } catch {
+            // non-fatal activity log
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('Password ya sasa') || msg.startsWith('Weka password')) {
+          throw err;
+        }
+        throw new Error(formatAuthErrorMessage(err));
       }
     },
     [accountProfile]

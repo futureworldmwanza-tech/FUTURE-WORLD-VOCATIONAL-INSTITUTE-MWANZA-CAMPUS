@@ -1106,7 +1106,7 @@ export async function resetStaffPasswordBySuperAdmin(params: {
 }): Promise<{ newUid: string; staffId: string }> {
   const { target, newPersonalPassword, actor } = params;
   if (target.uid === actor.uid) {
-    throw new Error('Kubadilisha password yako mwenyewe, tumia My Staff Profile > Change My Password.');
+    throw new Error('Kubadilisha password yako mwenyewe, tumia Change My Staff Password au My Staff Profile.');
   }
   if (!newPersonalPassword || newPersonalPassword.length < 8) {
     throw new Error('Password mpya ya staff lazima iwe na angalau herufi 8.');
@@ -1132,19 +1132,32 @@ export async function resetStaffPasswordBySuperAdmin(params: {
     if (msg.includes('auth/operation-not-allowed')) {
       throw new Error('Email/Password Sign-in haijawashwa kwenye Firebase Console.');
     }
+    if (msg.includes('auth/weak-password')) {
+      throw new Error('Password ni dhaifu sana. Tumia angalau herufi 8.');
+    }
+    if (msg.includes('auth/too-many-requests')) {
+      throw new Error('Maombi mengi kwa wakati mmoja. Subiri sekunde chache kisha jaribu tena.');
+    }
+    if (msg.includes('auth/network-request-failed')) {
+      throw new Error('Hitilafu ya mtandao wakati wa kubadilisha password. Hakikisha intaneti ipo kisha jaribu tena.');
+    }
     throw authErr;
   }
 
   try {
+    const safeFullName = (target.fullName || 'Staff Member').trim().slice(0, 120) || 'Staff Member';
+    const safePhone = (target.phone || '').trim().slice(0, 40);
+    const safeCourses = Array.isArray(target.assignedCourses) ? target.assignedCourses.slice(0, 20) : [];
+
     await setDoc(doc(db, 'staff', newUid), {
       uid: newUid,
       staffId: staffKey,
-      fullName: target.fullName,
+      fullName: safeFullName,
       email: freshAuthEmail,
-      phone: target.phone || '',
+      phone: safePhone,
       role: target.role,
       status: target.status,
-      assignedCourses: target.assignedCourses || [],
+      assignedCourses: safeCourses,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       createdBy: actor.uid,
@@ -1164,13 +1177,18 @@ export async function resetStaffPasswordBySuperAdmin(params: {
       });
     }
 
-    // Revoke old UID staff record so old password loses all Firestore access immediately
+    // Revoke old UID staff record & session so old password loses all Firestore access immediately
     await deleteDoc(doc(db, 'staff', target.uid));
+    try {
+      await deleteDoc(doc(db, 'staff_sessions', target.uid));
+    } catch {
+      // non-fatal if session document did not exist
+    }
 
     await logActivity({
       action: 'Reset Staff Personal Password',
       category: 'staff',
-      details: `Super Admin issued a new personal password for ${target.fullName} (Staff ID: ${staffKey}). Previous credential revoked.`,
+      details: `Super Admin issued a new personal password for ${safeFullName} (Staff ID: ${staffKey}). Previous credential revoked.`,
       targetId: newUid,
       actorUid: actor.uid,
       actorName: actor.fullName,
@@ -1181,6 +1199,66 @@ export async function resetStaffPasswordBySuperAdmin(params: {
   } catch (dbErr) {
     handleFirestoreError(dbErr, OperationType.WRITE, `staff/${newUid}`);
   }
+}
+
+/**
+ * Sets one common personal login password across all regular staff members
+ * (Manager, Accountant, Registrar, Instructor), explicitly excluding SuperAdmin and Admin accounts.
+ */
+export async function applyCommonPasswordToRegularStaff(params: {
+  commonPassword: string;
+  staffMembers: StaffMember[];
+  actor: StaffMember;
+  onProgress?: (completed: number, total: number, staffName: string) => void;
+}): Promise<{ updatedCount: number; skippedAdmins: number; failed: { name: string; reason: string }[] }> {
+  const { commonPassword, staffMembers, actor, onProgress } = params;
+  if (!commonPassword || commonPassword.length < 8) {
+    throw new Error('Common Staff Password lazima iwe na angalau herufi 8.');
+  }
+
+  const protectedCount = staffMembers.filter(
+    (m) => m.role === 'SuperAdmin' || m.role === 'Admin'
+  ).length;
+
+  const targets = staffMembers.filter(
+    (m) => m.role !== 'SuperAdmin' && m.role !== 'Admin' && m.uid !== actor.uid
+  );
+
+  let updatedCount = 0;
+  const failed: { name: string; reason: string }[] = [];
+
+  for (let i = 0; i < targets.length; i++) {
+    const member = targets[i];
+    onProgress?.(i, targets.length, member.fullName);
+    try {
+      await resetStaffPasswordBySuperAdmin({
+        target: member,
+        newPersonalPassword: commonPassword,
+        actor,
+      });
+      updatedCount++;
+    } catch (err) {
+      failed.push({
+        name: `${member.fullName} (${member.staffId || member.role})`,
+        reason: err instanceof Error ? err.message : 'Hitilafu isiyojulikana',
+      });
+    }
+    onProgress?.(i + 1, targets.length, member.fullName);
+  }
+
+  if (updatedCount > 0) {
+    await logActivity({
+      action: 'Set Common Staff Password',
+      category: 'staff',
+      details: `Super Admin applied one common password to ${updatedCount} regular staff member(s). SuperAdmin and Admin passwords remained untouched.`,
+      targetId: 'regular_staff_batch',
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  }
+
+  return { updatedCount, skippedAdmins: protectedCount, failed };
 }
 
 export async function deleteStaffMemberByAdmin(target: StaffMember, actor: StaffMember): Promise<void> {
