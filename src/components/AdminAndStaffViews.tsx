@@ -4,13 +4,15 @@ import {
   DatabaseBackup,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
-  Globe,
   KeyRound,
   PenTool,
   RotateCcw,
   Save,
   Search,
+  ShieldCheck,
   Trash2,
   Upload,
   UserCog,
@@ -32,19 +34,20 @@ import { db } from '../lib/firebase';
 import {
   createFullSystemBackup,
   createStaffAccountByAdmin,
-  DEFAULT_SHARED_STAFF_SLOTS,
   deleteStaffInvite,
+  deleteStaffMemberByAdmin,
   importStudentsFromSpreadsheet,
   logActivity,
   normalizeSharedProfiles,
+  resetStaffPasswordBySuperAdmin,
   restoreSystemBackup,
   saveInstitutePortalSettings,
-  triggerStaffPasswordReset,
+  setOrRotateSharedPassword,
   updateStaffMemberByAdmin,
   type BackupBundle,
   type ParsedSpreadsheetStudent,
 } from '../services/firestoreService';
-import type { SharedStaffSlot, StaffMember, StaffRole, StaffStatus } from '../types/institute';
+import type { StaffMember, StaffRole, StaffStatus } from '../types/institute';
 import { compressLogoToDataUrl, exportWorkbookSheetsToExcel } from '../utils/exportUtils';
 import { InstituteLogo, setCachedInstituteLogo } from './InstituteLogo';
 import { loadSavedSignature, saveStaffSignature, SignaturePadModal, type SignatureEntry } from './SignaturePadModal';
@@ -54,57 +57,87 @@ const ALL_ROLES: StaffRole[] = ['SuperAdmin', 'Admin', 'Manager', 'Accountant', 
 export function StaffManagementView({
   preselectedRole,
   onClearPreselectedRole,
+  onNavigateToDashboard,
 }: {
   preselectedRole?: StaffRole | null;
   onClearPreselectedRole?: () => void;
+  onNavigateToDashboard?: () => void;
 } = {}) {
-  const { staffProfile, accountProfile, activeSharedSlot, portalSettings, reloadPortalSettings } = useAuth();
+  const {
+    firebaseUser,
+    staffProfile,
+    accountProfile,
+    portalSettings,
+    sharedGateMeta,
+    changeOwnPassword,
+    reloadSharedGateMeta,
+    reloadPortalSettings,
+  } = useAuth();
+  const hasPasswordProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'password'));
   const { staffList, staffInvites, courses } = useData();
 
   const [showAdd, setShowAdd] = useState(false);
+  const [showOwnPwd, setShowOwnPwd] = useState(false);
   const [editingStaff, setEditingStaff] = useState<StaffMember | null>(null);
+  const [resettingStaff, setResettingStaff] = useState<StaffMember | null>(null);
+  const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
+  const [deletingUid, setDeletingUid] = useState<string | null>(null);
 
-  const [mode, setMode] = useState<'email-password' | 'google-invite'>('email-password');
+  const [staffIdInput, setStaffIdInput] = useState('');
   const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [role, setRole] = useState<StaffRole>('Registrar');
   const [status, setStatus] = useState<StaffStatus>('Active');
-  const [tempPassword, setTempPassword] = useState('');
+  const [personalPassword, setPersonalPassword] = useState('');
+  const [showPersonalPassword, setShowPersonalPassword] = useState(false);
   const [assignedCourses, setAssignedCourses] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const [sharedModeEnabled, setSharedModeEnabled] = useState<boolean>(portalSettings?.sharedModeEnabled ?? false);
-  const [sharedCollegeEmail, setSharedCollegeEmail] = useState<string>(
-    portalSettings?.sharedCollegeEmail || accountProfile?.email || staffProfile?.email || ''
-  );
-  const [sharedProfiles, setSharedProfiles] = useState<SharedStaffSlot[]>(
-    normalizeSharedProfiles(portalSettings?.sharedProfiles)
-  );
+  // Own personal password change state
+  const [ownCurrentPwd, setOwnCurrentPwd] = useState('');
+  const [ownNewPwd, setOwnNewPwd] = useState('');
+  const [ownConfirmPwd, setOwnConfirmPwd] = useState('');
+  const [savingOwnPwd, setSavingOwnPwd] = useState(false);
+
+  // Super Admin Shared Password state
+  const [newSharedPassword, setNewSharedPassword] = useState('');
+  const [confirmSharedPassword, setConfirmSharedPassword] = useState('');
+  const [showSharedPwd, setShowSharedPwd] = useState(false);
+  const [savingSharedPwd, setSavingSharedPwd] = useState(false);
+
+  // Super Admin reset staff personal password state
+  const [resetStaffPassword, setResetStaffPassword] = useState('');
+  const [confirmResetStaffPassword, setConfirmResetStaffPassword] = useState('');
+  const [savingResetStaff, setSavingResetStaff] = useState(false);
+
+  // Official Logo settings
   const [logoDataUrl, setLogoDataUrl] = useState<string>(portalSettings?.logoDataUrl || '');
   const [savingPortal, setSavingPortal] = useState(false);
 
   useEffect(() => {
     if (portalSettings) {
-      setSharedModeEnabled(Boolean(portalSettings.sharedModeEnabled));
-      setSharedCollegeEmail(portalSettings.sharedCollegeEmail || accountProfile?.email || '');
       setLogoDataUrl(portalSettings.logoDataUrl || '');
-      setSharedProfiles(normalizeSharedProfiles(portalSettings.sharedProfiles));
     }
-  }, [portalSettings, accountProfile?.email]);
+  }, [portalSettings]);
+
+  const isSuperAdmin = isSuperAdminUser(staffProfile?.role, accountProfile?.email, false);
+  const assignableRoles = useMemo(
+    () => (isSuperAdmin ? ALL_ROLES : ALL_ROLES.filter((r) => r !== 'SuperAdmin')),
+    [isSuperAdmin]
+  );
 
   useEffect(() => {
     if (preselectedRole) {
       setEditingStaff(null);
-      setRole(preselectedRole);
+      setResettingStaff(null);
+      setRole(!isSuperAdmin && preselectedRole === 'SuperAdmin' ? 'Admin' : preselectedRole);
       setShowAdd(true);
       onClearPreselectedRole?.();
     }
-  }, [preselectedRole, onClearPreselectedRole]);
+  }, [preselectedRole, onClearPreselectedRole, isSuperAdmin]);
 
-  const isSuperAdmin = isSuperAdminUser(staffProfile?.role, accountProfile?.email, Boolean(activeSharedSlot));
   const canManageStaff = Boolean(staffProfile && (isSuperAdmin || staffProfile.role === 'Admin'));
   if (!canManageStaff || !staffProfile) {
     return (
@@ -114,10 +147,6 @@ export function StaffManagementView({
     );
   }
 
-  const handleSlotChange = (index: number, patch: Partial<SharedStaffSlot>) => {
-    setSharedProfiles((prev) => prev.map((item, idx) => (idx === index ? { ...item, ...patch } : item)));
-  };
-
   const handleLogoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -126,7 +155,7 @@ export function StaffManagementView({
     try {
       const compressed = await compressLogoToDataUrl(file, 256);
       setLogoDataUrl(compressed);
-      setMessage('Logo imewekwa tayari. Bofya "Save Institute & Shared Email Settings" ili kusambaza kwenye vifaa vyote.');
+      setMessage('Logo imewekwa tayari. Bofya "Save Official Institute Logo" ili kusambaza kwenye vifaa vyote.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Imeshindikana kupakia picha ya logo.');
     } finally {
@@ -134,7 +163,7 @@ export function StaffManagementView({
     }
   };
 
-  const handleSavePortalSettings = async (e: React.FormEvent) => {
+  const handleSaveLogoSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setMessage(null);
@@ -142,9 +171,9 @@ export function StaffManagementView({
     try {
       await saveInstitutePortalSettings(
         {
-          sharedModeEnabled,
-          sharedCollegeEmail,
-          sharedProfiles,
+          sharedModeEnabled: false,
+          sharedCollegeEmail: portalSettings?.sharedCollegeEmail || '',
+          sharedProfiles: normalizeSharedProfiles(portalSettings?.sharedProfiles),
           logoDataUrl,
           phone: accountProfile?.phone || staffProfile.phone,
         },
@@ -152,38 +181,93 @@ export function StaffManagementView({
       );
       setCachedInstituteLogo(logoDataUrl || null);
       await reloadPortalSettings();
-      setMessage(
-        sharedModeEnabled
-          ? `Shared College Email Portal & Official Logo saved for ${sharedCollegeEmail}. Unified Super Admin / Manager and staff roles can sign in from any phone or computer.`
-          : 'Institute logo & portal settings saved. Individual staff login mode active.'
-      );
+      setMessage('Official Institute Logo imehifadhiwa na kusambazwa kwenye vifaa vyote.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save shared college email settings.');
+      setError(err instanceof Error ? err.message : 'Imeshindikana kuhifadhi logo ya chuo.');
     } finally {
       setSavingPortal(false);
     }
   };
 
+  const handleSaveSharedPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    if (!isSuperAdmin) {
+      setError('Ni Super Admin pekee anayeweza kubadilisha Shared Password.');
+      return;
+    }
+    if (newSharedPassword.length < 8) {
+      setError('Shared Password lazima iwe na angalau herufi 8.');
+      return;
+    }
+    if (newSharedPassword !== confirmSharedPassword) {
+      setError('Shared Password na uthibitisho wake hazilingani.');
+      return;
+    }
+
+    setSavingSharedPwd(true);
+    try {
+      const { gateVersion } = await setOrRotateSharedPassword({
+        newSharedPassword,
+        actor: staffProfile,
+      });
+      await reloadSharedGateMeta();
+      setNewSharedPassword('');
+      setConfirmSharedPassword('');
+      setMessage(
+        `Shared Password ya chuo imebadilishwa (Toleo #${gateVersion}). Password ya zamani haiwezi kutumika tena na staff wote watahitajika kuingiza Shared Password mpya.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Imeshindikana kubadilisha Shared Password.');
+    } finally {
+      setSavingSharedPwd(false);
+    }
+  };
+
   const resetForm = () => {
+    setStaffIdInput('');
     setFullName('');
-    setEmail('');
     setPhone('');
     setRole('Registrar');
     setStatus('Active');
-    setTempPassword('');
+    setPersonalPassword('');
     setAssignedCourses([]);
     setEditingStaff(null);
   };
 
   const openEdit = (member: StaffMember) => {
+    if (!isSuperAdmin && member.role === 'SuperAdmin') {
+      setError('Ni Super Admin pekee anayeweza kuhariri akaunti ya Super Admin.');
+      return;
+    }
+    setResettingStaff(null);
     setEditingStaff(member);
+    setStaffIdInput(member.staffId || '');
     setFullName(member.fullName);
-    setEmail(member.email);
     setPhone(member.phone);
     setRole(member.role);
     setStatus(member.status);
     setAssignedCourses(member.assignedCourses || []);
     setShowAdd(false);
+    setError(null);
+    setMessage(null);
+  };
+
+  const openResetPassword = (member: StaffMember) => {
+    if (!isSuperAdmin) {
+      setError('Ni Super Admin pekee anayeweza kurekebisha password za staff.');
+      return;
+    }
+    if (member.uid === staffProfile.uid) {
+      setError('Kubadilisha password yako mwenyewe, nenda kwenye My Staff Profile > Change My Password.');
+      return;
+    }
+    setEditingStaff(null);
+    setShowAdd(false);
+    setResettingStaff(member);
+    setResetStaffPassword('');
+    setConfirmResetStaffPassword('');
     setError(null);
     setMessage(null);
   };
@@ -196,19 +280,21 @@ export function StaffManagementView({
     e.preventDefault();
     setError(null);
     setMessage(null);
+    if (!isSuperAdmin && role === 'SuperAdmin') {
+      setError('Ni Super Admin pekee anayeweza kuunda akaunti ya Super Admin.');
+      return;
+    }
     setSaving(true);
     try {
       const res = await createStaffAccountByAdmin(
         {
-          mode,
+          staffId: staffIdInput,
           fullName,
-          email,
           phone,
           role,
           status,
           assignedCourses,
-          temporaryPassword: tempPassword,
-          sendVerification: true,
+          personalPassword,
         },
         staffProfile
       );
@@ -226,7 +312,11 @@ export function StaffManagementView({
     e.preventDefault();
     if (!editingStaff) return;
     if (editingStaff.uid === staffProfile.uid && status !== 'Active') {
-      setError('You cannot deactivate your own active Administrator account.');
+      setError('Huwezi kuzima akaunti yako mwenyewe ukiwa umeingia.');
+      return;
+    }
+    if (!isSuperAdmin && (editingStaff.role === 'SuperAdmin' || role === 'SuperAdmin')) {
+      setError('Ni Super Admin pekee anayeweza kuhariri au kutoa cheo cha Super Admin.');
       return;
     }
     setError(null);
@@ -235,10 +325,17 @@ export function StaffManagementView({
     try {
       await updateStaffMemberByAdmin(
         editingStaff,
-        { fullName, phone, role, status, assignedCourses },
+        {
+          staffId: staffIdInput.trim() ? staffIdInput : undefined,
+          fullName,
+          phone,
+          role,
+          status,
+          assignedCourses,
+        },
         staffProfile
       );
-      setMessage(`Updated ${fullName} (${role} · ${status}).`);
+      setMessage(`Taarifa za ${fullName} (${role} · ${status}) zimehifadhiwa.`);
       resetForm();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update staff account.');
@@ -247,14 +344,87 @@ export function StaffManagementView({
     }
   };
 
-  const handleSendReset = async (targetEmail: string) => {
+  const handleResetStaffPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resettingStaff || !isSuperAdmin) return;
     setError(null);
     setMessage(null);
+    if (resetStaffPassword.length < 8) {
+      setError('Password mpya lazima iwe na angalau herufi 8.');
+      return;
+    }
+    if (resetStaffPassword !== confirmResetStaffPassword) {
+      setError('Password mpya na uthibitisho wake hazilingani.');
+      return;
+    }
+
+    setSavingResetStaff(true);
     try {
-      await triggerStaffPasswordReset(targetEmail, staffProfile);
-      setMessage(`Password reset email sent to ${targetEmail}.`);
+      const res = await resetStaffPasswordBySuperAdmin({
+        target: resettingStaff,
+        newPersonalPassword: resetStaffPassword,
+        actor: staffProfile,
+      });
+      setMessage(
+        `Password binafsi ya ${resettingStaff.fullName} (Staff ID: ${res.staffId}) imebadilishwa. Password ya zamani imefutwa.`
+      );
+      setResettingStaff(null);
+      setResetStaffPassword('');
+      setConfirmResetStaffPassword('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send password reset email.');
+      setError(err instanceof Error ? err.message : 'Imeshindikana kubadilisha password ya staff.');
+    } finally {
+      setSavingResetStaff(false);
+    }
+  };
+
+  const handleChangeOwnPwdSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    if (ownNewPwd.length < 8) {
+      setError('Password yako mpya lazima iwe na angalau herufi 8.');
+      return;
+    }
+    if (ownNewPwd !== ownConfirmPwd) {
+      setError('Password mpya na uthibitisho wake hazilingani.');
+      return;
+    }
+    setSavingOwnPwd(true);
+    try {
+      await changeOwnPassword(ownCurrentPwd, ownNewPwd);
+      setOwnCurrentPwd('');
+      setOwnNewPwd('');
+      setOwnConfirmPwd('');
+      setShowOwnPwd(false);
+      setMessage('Password yako binafsi ya staff imebadilishwa kikamilifu.');
+    } catch (err) {
+      const msgText = err instanceof Error ? err.message : String(err);
+      if (msgText.includes('wrong-password') || msgText.includes('invalid-credential')) {
+        setError('Password ya sasa uliyoingiza si sahihi.');
+      } else {
+        setError(msgText || 'Imeshindikana kubadilisha password yako.');
+      }
+    } finally {
+      setSavingOwnPwd(false);
+    }
+  };
+
+  const handleDeleteStaff = async (member: StaffMember) => {
+    if (!isSuperAdmin || member.uid === staffProfile.uid) return;
+    setError(null);
+    setMessage(null);
+    setDeletingUid(member.uid);
+    try {
+      await deleteStaffMemberByAdmin(member, staffProfile);
+      if (editingStaff?.uid === member.uid) setEditingStaff(null);
+      if (resettingStaff?.uid === member.uid) setResettingStaff(null);
+      setConfirmDeleteUid(null);
+      setMessage(`Akaunti ya ${member.fullName} (${member.staffId || member.email}) imefutwa.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Imeshindikana kufuta akaunti ya staff.');
+    } finally {
+      setDeletingUid(null);
     }
   };
 
@@ -264,22 +434,40 @@ export function StaffManagementView({
         <div>
           <h1 className="text-xl font-bold text-slate-900">Staff Accounts &amp; Role Management</h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            Super Admin governance: manage Admin &amp; staff roles, activate/deactivate access, and reset forgotten passwords
+            Usimamizi wa akaunti za staff (Staff ID &amp; Password binafsi), roles 6 za chuo, na Shared Password ya chuo
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {onNavigateToDashboard && (
+            <button
+              type="button"
+              onClick={onNavigateToDashboard}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-emerald-600 bg-emerald-50 text-emerald-900 text-xs font-semibold rounded-lg hover:bg-emerald-100 cursor-pointer"
+            >
+              ← Rudi Dashboard
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => handleSendReset(accountProfile?.email || staffProfile.email)}
+            onClick={() => {
+              setShowAdd(false);
+              setEditingStaff(null);
+              setResettingStaff(null);
+              setShowOwnPwd((v) => !v);
+              setError(null);
+              setMessage(null);
+            }}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-300 bg-white text-slate-800 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
           >
             <KeyRound className="w-3.5 h-3.5" />
-            Reset My Admin Password
+            {showOwnPwd ? 'Close My Password' : 'Change My Staff Password'}
           </button>
           <button
             type="button"
             onClick={() => {
               resetForm();
+              setResettingStaff(null);
+              setShowOwnPwd(false);
               setShowAdd((v) => !v);
               setError(null);
               setMessage(null);
@@ -287,43 +475,194 @@ export function StaffManagementView({
             className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 cursor-pointer"
           >
             <UserPlus className="w-4 h-4" />
-            {showAdd ? 'Close Add Staff Form' : 'Add New Staff Account'}
+            {showAdd ? 'Close Add Staff Form' : 'Add Staff & Set Password'}
           </button>
         </div>
       </div>
 
+      {showOwnPwd && (
+        <form onSubmit={handleChangeOwnPwdSubmit} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Change My Personal Staff Password ({staffProfile.staffId || staffProfile.email})
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Badilisha password yako binafsi unayotumia kuingia na Staff ID yako.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOwnPwd(false)}
+              className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className={`grid grid-cols-1 ${hasPasswordProvider ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-4`}>
+            {hasPasswordProvider && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Current Password *</label>
+                <input
+                  type="password"
+                  required
+                  value={ownCurrentPwd}
+                  onChange={(e) => setOwnCurrentPwd(e.target.value)}
+                  placeholder="Password yako ya sasa"
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">New Staff Password (min 8) *</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={ownNewPwd}
+                onChange={(e) => setOwnNewPwd(e.target.value)}
+                placeholder="Password mpya"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Confirm New Password *</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={ownConfirmPwd}
+                onChange={(e) => setOwnConfirmPwd(e.target.value)}
+                placeholder="Rudia password mpya"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowOwnPwd(false)}
+              className="px-4 py-2 text-xs font-medium border border-slate-300 rounded-lg text-slate-700 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingOwnPwd}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+            >
+              <KeyRound className="w-4 h-4" />
+              {savingOwnPwd ? 'Updating...' : 'Save My New Password'}
+            </button>
+          </div>
+        </form>
+      )}
+
       {message && (
-        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-sm text-emerald-900">{message}</div>
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-sm text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+          <span>{message}</span>
+          {onNavigateToDashboard && (
+            <button
+              type="button"
+              onClick={onNavigateToDashboard}
+              className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0"
+            >
+              Nenda Dashboard →
+            </button>
+          )}
+        </div>
       )}
       {error && (
         <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700">{error}</div>
       )}
 
-      {/* Shared College Email Portal (Email Moja ya Chuo kwa Wote) */}
-      <form onSubmit={handleSavePortalSettings} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-200">
-          <div>
-            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-              <Globe className="w-4 h-4 text-[#820d14]" />
-              Shared College Email Login (Email Moja ya Chuo kwa Wote)
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Ruhusu management wote 6 (Super Admin, Admin, Manager, Accountant, Registrar, Instructor) kuingia kutoka simu au kompyuta yoyote kwa kutumia email moja ya chuo, kisha kila mmoja achague sehemu yake.
-            </p>
+      {/* Super Admin ONLY: College Shared Password Management */}
+      {isSuperAdmin && (
+        <form onSubmit={handleSaveSharedPassword} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-200">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#820d14]" />
+                College Shared Password (Super Admin Pekee)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Kila staff anahitaji kuingiza Shared Password hii pamoja na Staff ID &amp; Password yake binafsi wakati wa kuingia. Password huhifadhiwa kwa hash salama (haionekani kwa plaintext).
+              </p>
+            </div>
+            <span
+              className={`text-xs font-semibold px-3 py-1.5 rounded-lg border shrink-0 ${
+                sharedGateMeta
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-amber-50 border-amber-200 text-amber-800'
+              }`}
+            >
+              {sharedGateMeta ? `Active · Toleo #${sharedGateMeta.gateVersion}` : 'Haijawekwa Bado'}
+            </span>
           </div>
-          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 bg-slate-50 border border-slate-200 px-3 py-2 rounded-lg cursor-pointer shrink-0">
-            <input
-              type="checkbox"
-              checked={sharedModeEnabled}
-              onChange={(e) => setSharedModeEnabled(e.target.checked)}
-              className="rounded border-slate-300"
-            />
-            Enable Shared Login Mode
-          </label>
-        </div>
 
-        {/* Official Institute Logo Upload (Synced Across All Devices) */}
-        <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                {sharedGateMeta ? 'New Shared Password (min 8 chars) *' : 'Set Initial Shared Password (min 8 chars) *'}
+              </label>
+              <div className="relative">
+                <input
+                  type={showSharedPwd ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  value={newSharedPassword}
+                  onChange={(e) => setNewSharedPassword(e.target.value)}
+                  placeholder="Andika Shared Password mpya"
+                  className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSharedPwd((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showSharedPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Confirm Shared Password *
+              </label>
+              <input
+                type={showSharedPwd ? 'text' : 'password'}
+                required
+                minLength={8}
+                value={confirmSharedPassword}
+                onChange={(e) => setConfirmSharedPassword(e.target.value)}
+                placeholder="Rudia Shared Password mpya"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <p className="text-[11px] text-slate-600">
+              Ukibadilisha Shared Password, password ya zamani itafutwa mara moja na vikao vyote vya staff kwenye vifaa vingine vitahitaji kuingia tena kwa password mpya.
+            </p>
+            <button
+              type="submit"
+              disabled={savingSharedPwd}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-[#820d14] text-white text-xs font-semibold rounded-lg hover:bg-red-900 disabled:opacity-60 cursor-pointer shrink-0"
+            >
+              <KeyRound className="w-4 h-4" />
+              {savingSharedPwd
+                ? 'Inahifadhi...'
+                : sharedGateMeta
+                ? 'Change Shared Password'
+                : 'Set Shared Password'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Official Institute Logo Upload (Synced Across All Devices) */}
+      <form onSubmit={handleSaveLogoSettings} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center gap-3.5">
             <InstituteLogo
               srcOverride={logoDataUrl || undefined}
@@ -331,10 +670,10 @@ export function StaffManagementView({
               className="w-14 h-14 rounded-xl object-contain border border-slate-200 bg-white p-0.5 shrink-0"
             />
             <div>
-              <div className="text-xs font-bold text-slate-900">
+              <div className="text-sm font-bold text-slate-900">
                 Official Institute Logo / Logo Halisi ya Chuo
               </div>
-              <p className="text-[11px] text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-500 mt-0.5">
                 Pakia picha halisi ya logo ya Future World Vocational Institute (PNG/JPG). Itaonekana kwenye mfumo, risiti, na PDF kwenye simu na kompyuta zote.
               </p>
             </div>
@@ -342,7 +681,7 @@ export function StaffManagementView({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white border border-slate-300 text-slate-800 rounded-lg hover:bg-slate-100 cursor-pointer">
               <Upload className="w-3.5 h-3.5" />
-              Upload Official Logo
+              Upload Logo
               <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleLogoFileUpload} className="hidden" />
             </label>
             {logoDataUrl && (
@@ -352,111 +691,18 @@ export function StaffManagementView({
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 text-slate-600 bg-white rounded-lg hover:bg-slate-100 cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                Use Default FWVI Badge
+                Use Default Badge
               </button>
             )}
+            <button
+              type="submit"
+              disabled={savingPortal}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {savingPortal ? 'Saving...' : 'Save Official Institute Logo'}
+            </button>
           </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Official College Login Email (Email ya Chuo) *
-            </label>
-            <input
-              type="email"
-              required={sharedModeEnabled}
-              value={sharedCollegeEmail}
-              onChange={(e) => setSharedCollegeEmail(e.target.value)}
-              placeholder="e.g. info@futureworld.ac.tz or admin email"
-              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-            />
-            <p className="text-[11px] text-slate-500 mt-1">
-              Account hii lazima iwe Active Admin hapa chini (kama account yako ya sasa au Admin account ya chuo).
-            </p>
-          </div>
-          <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 leading-relaxed">
-            <strong>Mpangilio wa Management 6:</strong> Juu kabisa ni <strong>Super Admin</strong> (msimamizi mkuu), akifuatiwa na <strong>Admin</strong> (chini ya Super Admin, ana uwezo wa kufuta wanafunzi), kisha <strong>Manager</strong>, <strong>Accountant</strong>, <strong>Registrar</strong>, na <strong>Instructor</strong>.
-          </div>
-        </div>
-
-        <div className="overflow-x-auto border border-slate-200 rounded-lg">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-600">
-              <tr>
-                <th className="px-3 py-2.5">Role / Sehemu</th>
-                <th className="px-3 py-2.5">Staff / Profile Name</th>
-                <th className="px-3 py-2.5">Access PIN / Code (Optional)</th>
-                <th className="px-3 py-2.5">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {sharedProfiles.map((slot, idx) => (
-                <tr key={slot.id}>
-                  <td className="px-3 py-2 font-semibold text-slate-800 whitespace-nowrap">
-                    {slot.role === 'SuperAdmin'
-                      ? '1. Super Admin (Juu)'
-                      : slot.role === 'Admin'
-                      ? '2. Admin (Chini ya Super Admin)'
-                      : slot.role}
-                  </td>
-                  <td className="px-3 py-2">
-                    <input
-                      type="text"
-                      required
-                      value={slot.fullName}
-                      onChange={(e) => handleSlotChange(idx, { fullName: e.target.value })}
-                      className="w-full min-w-[160px] px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs"
-                    />
-                  </td>
-                  <td className="px-3 py-2">
-                    <input
-                      type="text"
-                      value={slot.pinCode}
-                      onChange={(e) => handleSlotChange(idx, { pinCode: e.target.value })}
-                      placeholder={
-                        slot.role === 'SuperAdmin'
-                          ? 'Super Admin PIN (optional)'
-                          : slot.role === 'Admin'
-                          ? 'Admin PIN (optional)'
-                          : 'PIN (optional)'
-                      }
-                      className="w-full min-w-[140px] px-2.5 py-1.5 font-mono-tabular bg-white border border-slate-300 rounded-md text-xs"
-                    />
-                  </td>
-                  <td className="px-3 py-2">
-                    <select
-                      value={slot.status}
-                      onChange={(e) => handleSlotChange(idx, { status: e.target.value as 'Active' | 'Inactive' })}
-                      className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs"
-                    >
-                      <option value="Active">Active</option>
-                      <option value="Inactive">Inactive</option>
-                    </select>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="flex flex-wrap justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => setSharedProfiles(DEFAULT_SHARED_STAFF_SLOTS)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Reset All 6 Management Roles
-          </button>
-          <button
-            type="submit"
-            disabled={savingPortal}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-[#820d14] text-white text-xs font-semibold rounded-lg hover:bg-red-900 disabled:opacity-60 cursor-pointer"
-          >
-            <Save className="w-4 h-4" />
-            {savingPortal ? 'Saving Settings...' : 'Save Shared College Email Settings'}
-          </button>
         </div>
       </form>
 
@@ -464,30 +710,27 @@ export function StaffManagementView({
       {showAdd && (
         <form onSubmit={handleCreate} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
-            <h2 className="text-base font-bold text-slate-900">Provision New Staff Account</h2>
-            <div className="flex gap-1 p-1 bg-slate-100 rounded-lg">
-              <button
-                type="button"
-                onClick={() => setMode('email-password')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-                  mode === 'email-password' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-                }`}
-              >
-                Email &amp; Password
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('google-invite')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-                  mode === 'google-invite' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-                }`}
-              >
-                Pre-Authorize Google Sign-In
-              </button>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Create New Staff Account (Staff ID &amp; Personal Password)</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Staff ataingia kwa kutumia Staff ID yake, Password yake binafsi, na Shared Password ya chuo (bila email).
+              </p>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Staff Username / Staff ID *</label>
+              <input
+                type="text"
+                required
+                minLength={2}
+                value={staffIdInput}
+                onChange={(e) => setStaffIdInput(e.target.value)}
+                placeholder="mfano: juma_hassan au fw_reg01"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Full Name *</label>
               <input
@@ -497,17 +740,6 @@ export function StaffManagementView({
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 placeholder="Staff full name"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Staff Email *</label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="staff@institute.ac.tz"
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
               />
             </div>
@@ -529,7 +761,7 @@ export function StaffManagementView({
                 onChange={(e) => setRole(e.target.value as StaffRole)}
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
               >
-                {ALL_ROLES.map((r) => (
+                {assignableRoles.map((r) => (
                   <option key={r} value={r}>
                     {formatRoleLabel(r)}
                   </option>
@@ -547,24 +779,31 @@ export function StaffManagementView({
                 <option value="Inactive">Inactive</option>
               </select>
             </div>
-            {mode === 'email-password' && (
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Temporary Password (min 8) *</label>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Personal Staff Password (min 8) *</label>
+              <div className="relative">
                 <input
-                  type="password"
+                  type={showPersonalPassword ? 'text' : 'password'}
                   required
                   minLength={8}
-                  value={tempPassword}
-                  onChange={(e) => setTempPassword(e.target.value)}
-                  placeholder="Initial password"
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                  value={personalPassword}
+                  onChange={(e) => setPersonalPassword(e.target.value)}
+                  placeholder="Password binafsi ya staff"
+                  className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-300 rounded-lg"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPersonalPassword((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showPersonalPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
-            )}
+            </div>
           </div>
 
           <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3">
-            <span className="font-semibold text-slate-900">{role} Permissions:</span> {ROLE_DESCRIPTIONS[role]}
+            <span className="font-semibold text-slate-900">{formatRoleLabel(role)} Permissions:</span> {ROLE_DESCRIPTIONS[role]}
           </p>
 
           {role === 'Instructor' && (
@@ -603,7 +842,7 @@ export function StaffManagementView({
               className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
             >
               <Save className="w-4 h-4" />
-              {saving ? 'Provisioning...' : mode === 'email-password' ? 'Create Staff Account' : 'Save Google Pre-Authorization'}
+              {saving ? 'Provisioning...' : 'Create Staff Account'}
             </button>
           </div>
         </form>
@@ -613,7 +852,9 @@ export function StaffManagementView({
       {editingStaff && (
         <form onSubmit={handleUpdate} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-slate-200">
-            <h2 className="text-base font-bold text-slate-900">Edit Staff Member · {editingStaff.email}</h2>
+            <h2 className="text-base font-bold text-slate-900">
+              Edit Staff Member · {editingStaff.staffId || editingStaff.fullName}
+            </h2>
             <button
               type="button"
               onClick={() => setEditingStaff(null)}
@@ -623,7 +864,19 @@ export function StaffManagementView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Staff Username / Staff ID</label>
+              <input
+                type="text"
+                required
+                minLength={2}
+                value={staffIdInput}
+                onChange={(e) => setStaffIdInput(e.target.value)}
+                placeholder="e.g. juma_hassan"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
               <input
@@ -650,7 +903,7 @@ export function StaffManagementView({
                 onChange={(e) => setRole(e.target.value as StaffRole)}
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
               >
-                {ALL_ROLES.map((r) => (
+                {assignableRoles.map((r) => (
                   <option key={r} value={r}>
                     {formatRoleLabel(r)}
                   </option>
@@ -671,21 +924,103 @@ export function StaffManagementView({
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {isSuperAdmin && editingStaff.uid !== staffProfile.uid ? (
+              <button
+                type="button"
+                onClick={() => openResetPassword(editingStaff)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-red-200 bg-red-50 text-[#820d14] text-xs font-semibold rounded-lg hover:bg-red-100 cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                Set / Reset Staff Password
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingStaff(null)}
+                className="px-4 py-2 text-xs font-medium border border-slate-300 rounded-lg text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                {saving ? 'Saving...' : 'Save Staff Changes'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Super Admin Reset Staff Personal Password Form */}
+      {isSuperAdmin && resettingStaff && (
+        <form onSubmit={handleResetStaffPasswordSubmit} className="bg-white border border-red-200 rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Reset Personal Password · {resettingStaff.fullName} ({resettingStaff.staffId || resettingStaff.email})
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Password mpya itachukua nafasi ya password ya zamani ya staff huyu mara moja bila kufuta rekodi za wanafunzi au malipo.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setResettingStaff(null)}
+              className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">New Personal Password (min 8) *</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={resetStaffPassword}
+                onChange={(e) => setResetStaffPassword(e.target.value)}
+                placeholder="Andika password mpya ya staff"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Confirm New Password *</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={confirmResetStaffPassword}
+                onChange={(e) => setConfirmResetStaffPassword(e.target.value)}
+                placeholder="Rudia password mpya"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setEditingStaff(null)}
+              onClick={() => setResettingStaff(null)}
               className="px-4 py-2 text-xs font-medium border border-slate-300 rounded-lg text-slate-700 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+              disabled={savingResetStaff}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-[#820d14] text-white text-xs font-semibold rounded-lg hover:bg-red-900 disabled:opacity-60 cursor-pointer"
             >
-              <Save className="w-4 h-4" />
-              {saving ? 'Saving...' : 'Save Staff Changes'}
+              <KeyRound className="w-4 h-4" />
+              {savingResetStaff ? 'Inabadilisha...' : 'Set New Staff Password'}
             </button>
           </div>
         </form>
@@ -702,7 +1037,7 @@ export function StaffManagementView({
             <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
               <tr>
                 <th className="px-4 py-3">Staff Name</th>
-                <th className="px-4 py-3">Email &amp; Phone</th>
+                <th className="px-4 py-3">Staff ID &amp; Phone</th>
                 <th className="px-4 py-3">Role</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3">Last Sign-In</th>
@@ -710,67 +1045,135 @@ export function StaffManagementView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
-              {staffList.map((member) => (
-                <tr key={member.uid} className="hover:bg-slate-50/70">
-                  <td className="px-4 py-3 font-medium text-slate-900">{member.fullName}</td>
-                  <td className="px-4 py-3">
-                    <div className="text-slate-800">{member.email}</div>
-                    <div className="text-xs font-mono-tabular text-slate-500">{member.phone || '—'}</div>
-                  </td>
-                  <td className="px-4 py-3 font-medium text-slate-800">{formatRoleLabel(member.role)}</td>
-                  <td className="px-4 py-3">
-                    <span
-                      className={`text-xs font-semibold ${
-                        member.status === 'Active'
-                          ? 'text-emerald-700'
-                          : member.status === 'Inactive'
-                          ? 'text-amber-700'
-                          : 'text-red-700'
-                      }`}
-                    >
-                      {member.status}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-xs font-mono-tabular text-slate-500">{member.lastLoginAt || 'Never'}</td>
-                  <td className="px-4 py-3 text-right whitespace-nowrap">
-                    <div className="inline-flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => openEdit(member)}
-                        className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer"
-                        title="Edit role / status"
+              {staffList.map((member) => {
+                const canModifyRow = isSuperAdmin || member.role !== 'SuperAdmin';
+                return (
+                  <tr key={member.uid} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3 font-medium text-slate-900">
+                      <span>{member.fullName}</span>
+                      {member.uid === staffProfile.uid && (
+                        <span className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                          You
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="text-slate-800 font-medium font-mono-tabular">
+                        {member.staffId || member.email}
+                      </div>
+                      {member.staffId && !member.email.endsWith('@staff.fwvi.local') && (
+                        <div className="text-[11px] text-slate-500">{member.email}</div>
+                      )}
+                      <div className="text-xs font-mono-tabular text-slate-500">{member.phone || '—'}</div>
+                    </td>
+                    <td className="px-4 py-3 font-medium text-slate-800">{formatRoleLabel(member.role)}</td>
+                    <td className="px-4 py-3">
+                      <span
+                        className={`text-xs font-semibold ${
+                          member.status === 'Active'
+                            ? 'text-emerald-700'
+                            : member.status === 'Inactive'
+                            ? 'text-amber-700'
+                            : 'text-red-700'
+                        }`}
                       >
-                        <Edit3 className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSendReset(member.email)}
-                        className="p-1.5 text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 rounded-md cursor-pointer"
-                        title="Send password reset email"
-                      >
-                        <KeyRound className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        {member.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-xs font-mono-tabular text-slate-500">{member.lastLoginAt || 'Never'}</td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        {canModifyRow && (
+                          <button
+                            type="button"
+                            onClick={() => openEdit(member)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-100 rounded-md cursor-pointer"
+                            title="Edit Staff ID / Role / Status"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            Edit
+                          </button>
+                        )}
+                        {isSuperAdmin && member.uid !== staffProfile.uid && (
+                          <button
+                            type="button"
+                            onClick={() => openResetPassword(member)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#820d14] border border-red-200 bg-red-50 hover:bg-red-100 rounded-md cursor-pointer"
+                            title="Change / Reset Staff Personal Password"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            Set Password
+                          </button>
+                        )}
+                        {isSuperAdmin && member.uid !== staffProfile.uid && (
+                          confirmDeleteUid === member.uid ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={deletingUid === member.uid}
+                                onClick={() => handleDeleteStaff(member)}
+                                className="px-2 py-1.5 text-xs font-semibold bg-red-700 text-white rounded-md hover:bg-red-800 disabled:opacity-60 cursor-pointer"
+                              >
+                                {deletingUid === member.uid ? '...' : 'Confirm Delete'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteUid(null)}
+                                className="px-2 py-1.5 text-xs font-medium border border-slate-300 text-slate-600 rounded-md hover:bg-slate-100 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteUid(member.uid)}
+                              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-red-700 border border-red-200 hover:bg-red-50 rounded-md cursor-pointer"
+                              title="Delete duplicate or unused staff account"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Delete
+                            </button>
+                          )
+                        )}
+                        {member.uid === staffProfile.uid && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowAdd(false);
+                              setEditingStaff(null);
+                              setResettingStaff(null);
+                              setShowOwnPwd(true);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 border border-slate-200 bg-slate-50 hover:bg-slate-100 rounded-md cursor-pointer"
+                            title="Change My Own Staff Password"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            My Password
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
       </div>
 
-      {/* Pending Google Pre-Authorizations */}
+      {/* Legacy Pending Invites (if any remain from previous setup) */}
       {staffInvites.length > 0 && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200">
-            <h2 className="text-sm font-bold text-slate-900">Google Sign-In Pre-Authorizations ({staffInvites.length})</h2>
+            <h2 className="text-sm font-bold text-slate-900">Legacy Pre-Authorizations ({staffInvites.length})</h2>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm text-left">
               <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                 <tr>
                   <th className="px-4 py-3">Staff Name</th>
-                  <th className="px-4 py-3">Email</th>
+                  <th className="px-4 py-3">Identifier</th>
                   <th className="px-4 py-3">Role</th>
                   <th className="px-4 py-3">State</th>
                   <th className="px-4 py-3 text-right">Revoke</th>
@@ -1303,11 +1706,19 @@ export function BackupRestoreView() {
 }
 
 export function ProfileView() {
-  const { staffProfile, sendPasswordReset, refreshProfile } = useAuth();
+  const { staffProfile, changeOwnPassword, refreshProfile } = useAuth();
   const [fullName, setFullName] = useState(staffProfile?.fullName || '');
   const [phone, setPhone] = useState(staffProfile?.phone || '');
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+
+  const [currentPwd, setCurrentPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [changingPwd, setChangingPwd] = useState(false);
+  const [pwdMsg, setPwdMsg] = useState<string | null>(null);
+  const [pwdErr, setPwdErr] = useState<string | null>(null);
+
   const sigStorageKey = staffProfile ? `${staffProfile.uid}_${staffProfile.role}` : '';
   const [savedSignature, setSavedSignature] = useState<SignatureEntry | null>(() =>
     sigStorageKey ? loadSavedSignature(sigStorageKey) : null
@@ -1342,9 +1753,35 @@ export function ProfileView() {
     }
   };
 
-  const handleReset = async () => {
-    await sendPasswordReset(staffProfile.email);
-    setMsg(`Password reset link sent to ${staffProfile.email}.`);
+  const handleChangeOwnPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdMsg(null);
+    setPwdErr(null);
+    if (newPwd.length < 8) {
+      setPwdErr('Password mpya lazima iwe na angalau herufi 8.');
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      setPwdErr('Password mpya na uthibitisho wake hazilingani.');
+      return;
+    }
+    setChangingPwd(true);
+    try {
+      await changeOwnPassword(currentPwd, newPwd);
+      setCurrentPwd('');
+      setNewPwd('');
+      setConfirmPwd('');
+      setPwdMsg('Password yako binafsi imebadilishwa kikamilifu.');
+    } catch (err) {
+      const msgText = err instanceof Error ? err.message : String(err);
+      if (msgText.includes('wrong-password') || msgText.includes('invalid-credential')) {
+        setPwdErr('Password ya sasa uliyoingiza si sahihi.');
+      } else {
+        setPwdErr(msgText || 'Imeshindikana kubadilisha password.');
+      }
+    } finally {
+      setChangingPwd(false);
+    }
   };
 
   return (
@@ -1360,12 +1797,12 @@ export function ProfileView() {
 
       <form onSubmit={handleSaveProfile} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Staff Email</label>
+          <label className="block text-xs font-medium text-slate-700 mb-1">Staff Username / Staff ID</label>
           <input
             type="text"
             readOnly
-            value={staffProfile.email}
-            className="w-full px-3 py-2 text-sm bg-slate-100 border border-slate-200 rounded-lg text-slate-600"
+            value={staffProfile.staffId || staffProfile.email}
+            className="w-full px-3 py-2 text-sm bg-slate-100 border border-slate-200 rounded-lg text-slate-600 font-mono-tabular"
           />
         </div>
         <div>
@@ -1391,15 +1828,7 @@ export function ProfileView() {
 
         {msg && <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">{msg}</div>}
 
-        <div className="flex flex-wrap justify-between gap-3 pt-2">
-          <button
-            type="button"
-            onClick={handleReset}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-          >
-            <KeyRound className="w-3.5 h-3.5" />
-            Send Password Reset Email
-          </button>
+        <div className="flex justify-end pt-2">
           <button
             type="submit"
             disabled={saving}
@@ -1407,6 +1836,68 @@ export function ProfileView() {
           >
             <Save className="w-4 h-4" />
             {saving ? 'Saving...' : 'Save Profile'}
+          </button>
+        </div>
+      </form>
+
+      {/* Change Own Personal Password */}
+      <form onSubmit={handleChangeOwnPassword} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-slate-700" />
+            Change My Personal Password
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Badilisha password yako binafsi ya kuingia kwenye mfumo.
+          </p>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-1">Current Password *</label>
+          <input
+            type="password"
+            required
+            value={currentPwd}
+            onChange={(e) => setCurrentPwd(e.target.value)}
+            className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+          />
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">New Password (min 8) *</label>
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={newPwd}
+              onChange={(e) => setNewPwd(e.target.value)}
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Confirm New Password *</label>
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={confirmPwd}
+              onChange={(e) => setConfirmPwd(e.target.value)}
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+        </div>
+
+        {pwdErr && <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">{pwdErr}</div>}
+        {pwdMsg && <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">{pwdMsg}</div>}
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={changingPwd}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            {changingPwd ? 'Updating...' : 'Update My Password'}
           </button>
         </div>
       </form>

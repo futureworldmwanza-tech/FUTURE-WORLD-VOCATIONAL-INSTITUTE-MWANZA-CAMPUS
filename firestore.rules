@@ -27,8 +27,17 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email != null && request.auth.token.email_verified == true;
     }
 
+    function isEmailAuthOrVerified() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && (
+          isVerifiedEmail()
+          || request.auth.token.firebase.sign_in_provider == 'password'
+        );
+    }
+
     function isBootstrapOwnerEmail() {
-      return isVerifiedEmail() && request.auth.token.email.lower() == 'phiderisanthony@gmail.com';
+      return isEmailAuthOrVerified() && request.auth.token.email.lower() == 'phiderisanthony@gmail.com';
     }
 
     function staffDocExists() {
@@ -45,6 +54,12 @@ service cloud.firestore {
 
     function hasRole(roleName) {
       return isActiveStaff() && staffData().role == roleName;
+    }
+
+    function isSuperAdmin() {
+      return hasRole('SuperAdmin')
+        || (isActiveStaff() && isBootstrapOwnerEmail())
+        || (!staffDocExists() && isBootstrapOwnerEmail());
     }
 
     function isAdmin() {
@@ -69,6 +84,19 @@ service cloud.firestore {
 
     function isManager() {
       return hasRole('Manager');
+    }
+
+    function sharedGateNotInitialized() {
+      return !exists(/databases/$(database)/documents/system_settings/shared_gate);
+    }
+
+    function hasValidSharedGate() {
+      return !exists(/databases/$(database)/documents/system_settings/shared_gate)
+        || (
+          exists(/databases/$(database)/documents/staff_sessions/$(request.auth.uid))
+          && get(/databases/$(database)/documents/staff_sessions/$(request.auth.uid)).data.gateVersion == get(/databases/$(database)/documents/system_settings/shared_gate).data.gateVersion
+          && get(/databases/$(database)/documents/staff_sessions/$(request.auth.uid)).data.gateHash == get(/databases/$(database)/documents/system_settings/shared_gate).data.gateHash
+        );
     }
 
     function inviteKeyForAuthEmail() {
@@ -109,10 +137,48 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidSharedGate(data) {
+      return data.keys().hasAll(['gateHash', 'gateSalt', 'gateVersion', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['gateHash', 'gateSalt', 'gateVersion', 'updatedAt', 'updatedBy'])
+        && data.gateHash is string && data.gateHash.size() == 64 && data.gateHash.matches('^[a-f0-9]{64}$')
+        && data.gateSalt is string && data.gateSalt.size() >= 16 && data.gateSalt.size() <= 64
+        && data.gateVersion is number && data.gateVersion >= 1
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+    }
+
+    function isValidSharedGateMeta(data) {
+      return data.keys().hasAll(['gateVersion', 'gateSalt', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['gateVersion', 'gateSalt', 'updatedAt', 'updatedBy'])
+        && data.gateVersion is number && data.gateVersion >= 1
+        && data.gateSalt is string && data.gateSalt.size() >= 16 && data.gateSalt.size() <= 64
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+    }
+
+    function isValidStaffSession(data) {
+      return data.keys().hasAll(['uid', 'gateVersion', 'gateHash', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'gateVersion', 'gateHash', 'updatedAt'])
+        && data.uid is string && data.uid == request.auth.uid
+        && data.gateVersion is number && data.gateVersion >= 1
+        && data.gateHash is string && data.gateHash.size() == 64 && data.gateHash.matches('^[a-f0-9]{64}$')
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffDirectory(data) {
+      return data.keys().hasAll(['staffKey', 'authIdentifier', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['staffKey', 'authIdentifier', 'updatedAt', 'updatedBy'])
+        && data.staffKey is string && data.staffKey.size() >= 2 && data.staffKey.size() <= 60
+        && data.authIdentifier is string && data.authIdentifier.size() >= 3 && data.authIdentifier.size() <= 200
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+    }
+
     function isValidStaff(data) {
       return data.keys().hasAll(['uid', 'fullName', 'email', 'phone', 'role', 'status', 'assignedCourses', 'createdAt', 'updatedAt', 'createdBy'])
-        && data.keys().hasOnly(['uid', 'fullName', 'email', 'phone', 'role', 'status', 'assignedCourses', 'createdAt', 'updatedAt', 'createdBy', 'lastLoginAt'])
+        && data.keys().hasOnly(['uid', 'staffId', 'fullName', 'email', 'phone', 'role', 'status', 'assignedCourses', 'createdAt', 'updatedAt', 'createdBy', 'lastLoginAt'])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && (!('staffId' in data) || (data.staffId is string && data.staffId.size() >= 2 && data.staffId.size() <= 60))
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.phone is string && data.phone.size() <= 40
@@ -327,7 +393,12 @@ service cloud.firestore {
 
     // Collection rules
     match /system_settings/{settingId} {
-      allow get: if isSignedIn() && isValidId(settingId) && (settingId == 'bootstrap' || isActiveStaff());
+      allow get: if isSignedIn() && isValidId(settingId) && (
+        settingId == 'bootstrap'
+        || (settingId == 'shared_gate' && isSuperAdmin())
+        || (settingId == 'shared_gate_meta' && isActiveStaff())
+        || (settingId == 'institute' && isActiveStaff() && hasValidSharedGate())
+      );
       allow list: if false;
       allow create: if isSignedIn() && isValidId(settingId) && (
         (settingId == 'bootstrap'
@@ -335,65 +406,131 @@ service cloud.firestore {
           && isValidBootstrap(incoming())
           && incoming().adminUid == request.auth.uid
           && incoming().initializedAt == request.time)
-        || (settingId == 'institute' && isAdmin() && isValidInstituteSetting(incoming()) && incoming().updatedAt == request.time)
+        || (settingId == 'shared_gate'
+          && isSuperAdmin()
+          && isValidSharedGate(incoming())
+          && incoming().gateVersion == 1
+          && incoming().updatedBy == request.auth.uid
+          && incoming().updatedAt == request.time)
+        || (settingId == 'shared_gate_meta'
+          && isSuperAdmin()
+          && isValidSharedGateMeta(incoming())
+          && incoming().gateVersion == 1
+          && incoming().updatedBy == request.auth.uid
+          && incoming().updatedAt == request.time)
+        || (settingId == 'institute' && isAdmin() && hasValidSharedGate() && isValidInstituteSetting(incoming()) && incoming().updatedAt == request.time)
       );
-      allow update: if isAdmin() && isValidId(settingId) && settingId == 'institute'
-        && isValidInstituteSetting(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && (
+        (settingId == 'shared_gate'
+          && isSuperAdmin()
+          && isValidSharedGate(incoming())
+          && incoming().gateVersion == existing().gateVersion + 1
+          && incoming().updatedBy == request.auth.uid
+          && incoming().updatedAt == request.time)
+        || (settingId == 'shared_gate_meta'
+          && isSuperAdmin()
+          && isValidSharedGateMeta(incoming())
+          && incoming().gateVersion == existing().gateVersion + 1
+          && incoming().updatedBy == request.auth.uid
+          && incoming().updatedAt == request.time)
+        || (settingId == 'institute'
+          && isAdmin()
+          && hasValidSharedGate()
+          && isValidInstituteSetting(incoming())
+          && incoming().updatedAt == request.time)
+      );
       allow delete: if false;
     }
 
+    match /staff_sessions/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+      allow list: if false;
+      allow create, update: if isActiveStaff()
+        && isValidId(uid)
+        && uid == request.auth.uid
+        && isValidStaffSession(incoming())
+        && exists(/databases/$(database)/documents/system_settings/shared_gate)
+        && incoming().gateVersion == get(/databases/$(database)/documents/system_settings/shared_gate).data.gateVersion
+        && incoming().gateHash == get(/databases/$(database)/documents/system_settings/shared_gate).data.gateHash
+        && incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin() || (isSignedIn() && request.auth.uid == uid);
+    }
+
+    match /staff_directory/{staffKey} {
+      allow get: if isValidId(staffKey);
+      allow list: if false;
+      allow create: if (isAdmin() && hasValidSharedGate())
+        && isValidId(staffKey)
+        && isValidStaffDirectory(incoming())
+        && incoming().staffKey == staffKey
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if (isAdmin() && hasValidSharedGate())
+        && isValidId(staffKey)
+        && isValidStaffDirectory(incoming())
+        && incoming().staffKey == staffKey
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || existing().updatedBy == request.auth.uid);
+      allow delete: if isAdmin() && hasValidSharedGate() && isValidId(staffKey)
+        && (isSuperAdmin() || existing().updatedBy == request.auth.uid);
+    }
+
     match /admins/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || (isAdmin() && hasValidSharedGate()));
+      allow list: if isAdmin() && hasValidSharedGate();
       allow create: if isSignedIn() && isValidId(uid) && isValidAdminRecord(incoming())
         && incoming().createdAt == request.time
         && (
-          isAdmin()
-          || (uid == request.auth.uid && !exists(/databases/$(database)/documents/system_settings/bootstrap))
+          (isAdmin() && hasValidSharedGate())
+          || (uid == request.auth.uid && (!exists(/databases/$(database)/documents/system_settings/bootstrap) || sharedGateNotInitialized()))
           || (uid == request.auth.uid && isBootstrapOwnerEmail())
         );
       allow update, delete: if false;
     }
 
     match /staff/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin() || isManager());
-      allow list: if isAdmin() || isManager();
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || ((isAdmin() || isManager()) && hasValidSharedGate()));
+      allow list: if (isAdmin() || isManager()) && hasValidSharedGate();
       allow create: if isSignedIn() && isValidId(uid) && isValidStaff(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
+          (isAdmin() && hasValidSharedGate() && (incoming().role != 'SuperAdmin' || isSuperAdmin()))
           || (uid == request.auth.uid && incoming().role in ['SuperAdmin', 'Admin', 'Manager'] && incoming().status == 'Active' && (!exists(/databases/$(database)/documents/system_settings/bootstrap) || isBootstrapOwnerEmail()))
+          || (uid == request.auth.uid && incoming().role == 'SuperAdmin' && incoming().status == 'Active' && sharedGateNotInitialized())
           || (uid == request.auth.uid
-              && isVerifiedEmail()
+              && isEmailAuthOrVerified()
               && exists(/databases/$(database)/documents/staff_invites/$(inviteKeyForAuthEmail()))
               && get(/databases/$(database)/documents/staff_invites/$(inviteKeyForAuthEmail())).data.claimed == false
               && get(/databases/$(database)/documents/staff_invites/$(inviteKeyForAuthEmail())).data.status == 'Active'
               && incoming().role == get(/databases/$(database)/documents/staff_invites/$(inviteKeyForAuthEmail())).data.role
+              && incoming().role != 'SuperAdmin'
               && incoming().status == 'Active')
         );
       allow update: if isSignedIn() && isValidId(uid) && isValidStaff(incoming())
+        && hasValidSharedGate()
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
+          (isAdmin() && ((existing().role != 'SuperAdmin' && incoming().role != 'SuperAdmin') || isSuperAdmin()))
           || (request.auth.uid == uid
               && isActiveStaff()
               && incoming().role == existing().role
               && incoming().status == existing().status
               && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt', 'lastLoginAt']))
         );
-      allow delete: if isAdmin() && isValidId(uid) && uid != request.auth.uid;
+      allow delete: if isAdmin() && hasValidSharedGate() && isValidId(uid) && uid != request.auth.uid && (existing().role != 'SuperAdmin' || isSuperAdmin());
     }
 
     match /staff_invites/{inviteId} {
-      allow get: if isValidId(inviteId) && (isAdmin() || (isVerifiedEmail() && resource.data.email.lower() == request.auth.token.email.lower()));
-      allow list: if isAdmin();
-      allow create: if isAdmin() && isValidId(inviteId) && isValidStaffInvite(incoming()) && incoming().createdAt == request.time;
+      allow get: if isValidId(inviteId) && ((isAdmin() && hasValidSharedGate()) || (isEmailAuthOrVerified() && resource.data.email.lower() == request.auth.token.email.lower()));
+      allow list: if isAdmin() && hasValidSharedGate();
+      allow create: if isAdmin() && hasValidSharedGate() && isValidId(inviteId) && isValidStaffInvite(incoming()) && incoming().createdAt == request.time;
       allow update: if isSignedIn() && isValidId(inviteId) && isValidStaffInvite(incoming()) && (
-        isAdmin()
-        || (isVerifiedEmail()
+        (isAdmin() && hasValidSharedGate())
+        || (isEmailAuthOrVerified()
             && existing().email.lower() == request.auth.token.email.lower()
             && existing().claimed == false
             && incoming().claimed == true
@@ -403,58 +540,58 @@ service cloud.firestore {
             && incoming().email == existing().email
             && incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'claimedUid']))
       );
-      allow delete: if isAdmin() && isValidId(inviteId);
+      allow delete: if isAdmin() && hasValidSharedGate() && isValidId(inviteId);
     }
 
     match /courses/{courseId} {
-      allow get: if isActiveStaff() && isValidId(courseId);
-      allow list: if isActiveStaff();
-      allow create: if isAdmin() && isValidId(courseId) && isValidCourse(incoming()) && incoming().updatedAt == request.time;
-      allow update: if isAdmin() && isValidId(courseId) && isValidCourse(incoming()) && incoming().id == existing().id && incoming().updatedAt == request.time;
-      allow delete: if isAdmin() && isValidId(courseId);
+      allow get: if isActiveStaff() && hasValidSharedGate() && isValidId(courseId);
+      allow list: if isActiveStaff() && hasValidSharedGate();
+      allow create: if isAdmin() && hasValidSharedGate() && isValidId(courseId) && isValidCourse(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && hasValidSharedGate() && isValidId(courseId) && isValidCourse(incoming()) && incoming().id == existing().id && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && hasValidSharedGate() && isValidId(courseId);
     }
 
     match /students/{studentId} {
-      allow get: if isActiveStaff() && isValidId(studentId);
-      allow list: if isActiveStaff();
-      allow create: if (isAdmin() || isRegistrar()) && isValidId(studentId) && isValidStudent(incoming())
+      allow get: if isActiveStaff() && hasValidSharedGate() && isValidId(studentId);
+      allow list: if isActiveStaff() && hasValidSharedGate();
+      allow create: if (isAdmin() || isRegistrar()) && hasValidSharedGate() && isValidId(studentId) && isValidStudent(incoming())
         && (isAdmin() || incoming().createdByUid == request.auth.uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if (isAdmin() || isRegistrar()) && isValidId(studentId) && isValidStudent(incoming())
+      allow update: if (isAdmin() || isRegistrar()) && hasValidSharedGate() && isValidId(studentId) && isValidStudent(incoming())
         && incoming().id == existing().id
         && incoming().registrationNumber == existing().registrationNumber
         && incoming().createdAt == existing().createdAt
         && incoming().createdByUid == existing().createdByUid
         && incoming().updatedByUid == request.auth.uid
         && incoming().updatedAt == request.time;
-      allow delete: if isAdmin() && isValidId(studentId);
+      allow delete: if isAdmin() && hasValidSharedGate() && isValidId(studentId);
     }
 
     match /outreach_students/{outreachId} {
-      allow get: if isActiveStaff() && isValidId(outreachId);
-      allow list: if isActiveStaff();
-      allow create: if (isAdmin() || isRegistrar()) && isValidId(outreachId) && isValidOutreachStudent(incoming())
+      allow get: if isActiveStaff() && hasValidSharedGate() && isValidId(outreachId);
+      allow list: if isActiveStaff() && hasValidSharedGate();
+      allow create: if (isAdmin() || isRegistrar()) && hasValidSharedGate() && isValidId(outreachId) && isValidOutreachStudent(incoming())
         && (isAdmin() || incoming().createdByUid == request.auth.uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if (isAdmin() || isRegistrar()) && isValidId(outreachId) && isValidOutreachStudent(incoming())
+      allow update: if (isAdmin() || isRegistrar()) && hasValidSharedGate() && isValidId(outreachId) && isValidOutreachStudent(incoming())
         && incoming().id == existing().id
         && incoming().registrationNumber == existing().registrationNumber
         && incoming().createdAt == existing().createdAt
         && incoming().createdByUid == existing().createdByUid
         && incoming().updatedByUid == request.auth.uid
         && incoming().updatedAt == request.time;
-      allow delete: if isAdmin() && isValidId(outreachId);
+      allow delete: if isAdmin() && hasValidSharedGate() && isValidId(outreachId);
     }
 
     match /payments/{paymentId} {
-      allow get: if isValidId(paymentId) && (isAdmin() || isAccountant() || isManager() || isRegistrar());
-      allow list: if isAdmin() || isAccountant() || isManager() || isRegistrar();
-      allow create: if (isAdmin() || isAccountant()) && isValidId(paymentId) && isValidPayment(incoming())
+      allow get: if isValidId(paymentId) && hasValidSharedGate() && (isAdmin() || isAccountant() || isManager() || isRegistrar());
+      allow list: if hasValidSharedGate() && (isAdmin() || isAccountant() || isManager() || isRegistrar());
+      allow create: if (isAdmin() || isAccountant()) && hasValidSharedGate() && isValidId(paymentId) && isValidPayment(incoming())
         && (isAdmin() || incoming().recordedByUid == request.auth.uid)
         && incoming().createdAt == request.time;
-      allow update: if isAdmin() && isValidId(paymentId) && isValidPayment(incoming())
+      allow update: if isAdmin() && hasValidSharedGate() && isValidId(paymentId) && isValidPayment(incoming())
         && incoming().id == existing().id
         && incoming().receiptNumber == existing().receiptNumber
         && incoming().createdAt == existing().createdAt;
@@ -462,36 +599,36 @@ service cloud.firestore {
     }
 
     match /receipts/{receiptId} {
-      allow get: if isValidId(receiptId) && (isAdmin() || isAccountant() || isManager() || isRegistrar());
-      allow list: if isAdmin() || isAccountant() || isManager() || isRegistrar();
-      allow create: if (isAdmin() || isAccountant()) && isValidId(receiptId) && isValidReceipt(incoming())
+      allow get: if isValidId(receiptId) && hasValidSharedGate() && (isAdmin() || isAccountant() || isManager() || isRegistrar());
+      allow list: if hasValidSharedGate() && (isAdmin() || isAccountant() || isManager() || isRegistrar());
+      allow create: if (isAdmin() || isAccountant()) && hasValidSharedGate() && isValidId(receiptId) && isValidReceipt(incoming())
         && (isAdmin() || incoming().issuedByUid == request.auth.uid)
         && incoming().createdAt == request.time;
       allow update, delete: if false;
     }
 
     match /attendance/{attendanceId} {
-      allow get: if isActiveStaff() && isValidId(attendanceId);
-      allow list: if isActiveStaff();
-      allow create: if (isAdmin() || isInstructor()) && isValidId(attendanceId) && isValidAttendance(incoming())
+      allow get: if isActiveStaff() && hasValidSharedGate() && isValidId(attendanceId);
+      allow list: if isActiveStaff() && hasValidSharedGate();
+      allow create: if (isAdmin() || isInstructor()) && hasValidSharedGate() && isValidId(attendanceId) && isValidAttendance(incoming())
         && (isAdmin() || incoming().markedByUid == request.auth.uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if (isAdmin() || isInstructor()) && isValidId(attendanceId) && isValidAttendance(incoming())
+      allow update: if (isAdmin() || isInstructor()) && hasValidSharedGate() && isValidId(attendanceId) && isValidAttendance(incoming())
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
         && incoming().markedByUid == request.auth.uid
         && incoming().updatedAt == request.time;
-      allow delete: if isAdmin() && isValidId(attendanceId);
+      allow delete: if isAdmin() && hasValidSharedGate() && isValidId(attendanceId);
     }
 
     match /counters/{counterId} {
-      allow get: if isActiveStaff() && isValidId(counterId);
-      allow list: if isAdmin();
-      allow create: if (isAdmin() || isRegistrar() || isAccountant()) && isValidId(counterId) && isValidCounter(incoming())
+      allow get: if isActiveStaff() && hasValidSharedGate() && isValidId(counterId);
+      allow list: if isAdmin() && hasValidSharedGate();
+      allow create: if (isAdmin() || isRegistrar() || isAccountant()) && hasValidSharedGate() && isValidId(counterId) && isValidCounter(incoming())
         && incoming().lastSeq >= 1
         && incoming().updatedAt == request.time;
-      allow update: if (isAdmin() || isRegistrar() || isAccountant()) && isValidId(counterId) && isValidCounter(incoming())
+      allow update: if (isAdmin() || isRegistrar() || isAccountant()) && hasValidSharedGate() && isValidId(counterId) && isValidCounter(incoming())
         && incoming().type == existing().type
         && incoming().year == existing().year
         && (isAdmin() || incoming().lastSeq == existing().lastSeq + 1)
@@ -500,18 +637,18 @@ service cloud.firestore {
     }
 
     match /activity_logs/{logId} {
-      allow get: if isValidId(logId) && (isAdmin() || isManager());
-      allow list: if isAdmin() || isManager();
-      allow create: if isSignedIn() && isValidId(logId) && isValidActivityLog(incoming())
+      allow get: if isValidId(logId) && hasValidSharedGate() && (isAdmin() || isManager());
+      allow list: if hasValidSharedGate() && (isAdmin() || isManager());
+      allow create: if isSignedIn() && hasValidSharedGate() && isValidId(logId) && isValidActivityLog(incoming())
         && incoming().actorUid == request.auth.uid
         && incoming().createdAt == request.time;
       allow update, delete: if false;
     }
 
     match /backups/{backupId} {
-      allow get: if isValidId(backupId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isAdmin() && isValidId(backupId) && isValidBackupRecord(incoming())
+      allow get: if isValidId(backupId) && hasValidSharedGate() && isAdmin();
+      allow list: if hasValidSharedGate() && isAdmin();
+      allow create: if isAdmin() && hasValidSharedGate() && isValidId(backupId) && isValidBackupRecord(incoming())
         && incoming().createdByUid == request.auth.uid
         && incoming().createdAt == request.time;
       allow update, delete: if false;

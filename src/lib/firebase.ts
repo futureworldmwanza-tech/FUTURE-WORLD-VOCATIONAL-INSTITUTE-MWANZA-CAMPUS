@@ -1,12 +1,32 @@
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
-import { getAuth, type Auth } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
+  getAuth,
+  indexedDBLocalPersistence,
+  initializeAuth,
+  inMemoryPersistence,
+  type Auth,
+} from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer, type Firestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app: FirebaseApp = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
 
+function initPrimaryAuth(targetApp: FirebaseApp): Auth {
+  try {
+    return initializeAuth(targetApp, {
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence],
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    return getAuth(targetApp);
+  }
+}
+
 export const db: Firestore = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth: Auth = getAuth(app);
+export const auth: Auth = initPrimaryAuth(app);
 
 /**
  * Secondary Auth instance so an Admin can create new Email/Password staff accounts
@@ -15,7 +35,13 @@ export const auth: Auth = getAuth(app);
 export function getSecondaryAuth(): Auth {
   const existing = getApps().find((a) => a.name === 'staff-provisioning');
   const secApp = existing ?? initializeApp(firebaseConfig, 'staff-provisioning');
-  return getAuth(secApp);
+  try {
+    return initializeAuth(secApp, {
+      persistence: inMemoryPersistence,
+    });
+  } catch {
+    return getAuth(secApp);
+  }
 }
 
 export enum OperationType {

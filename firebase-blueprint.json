@@ -48,6 +48,7 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "staffId": { "type": "string", "minLength": 2, "maxLength": 60 },
         "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "email": { "type": "string", "minLength": 3, "maxLength": 200 },
         "phone": { "type": "string", "maxLength": 40 },
@@ -59,6 +60,30 @@
         "createdBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["uid", "fullName", "email", "phone", "role", "status", "assignedCourses", "createdAt", "updatedAt", "createdBy"]
+    },
+    "StaffSession": {
+      "title": "StaffSession",
+      "description": "Server-verified Shared Password session proof per authenticated staff UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "gateVersion": { "type": "number" },
+        "gateHash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "gateVersion", "gateHash", "updatedAt"]
+    },
+    "StaffDirectory": {
+      "title": "StaffDirectory",
+      "description": "Non-listable Staff ID to internal Auth identifier mapping.",
+      "type": "object",
+      "properties": {
+        "staffKey": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "authIdentifier": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["staffKey", "authIdentifier", "updatedAt", "updatedBy"]
     },
     "StaffInvite": {
       "title": "StaffInvite",
@@ -302,6 +327,14 @@
     "/staff/{uid}": {
       "schema": { "$ref": "#/entities/StaffMember" },
       "description": "Staff accounts, role assignments, and active/inactive statuses."
+    },
+    "/staff_sessions/{uid}": {
+      "schema": { "$ref": "#/entities/StaffSession" },
+      "description": "Per-user Shared Password proof verified by Firestore rules."
+    },
+    "/staff_directory/{staffKey}": {
+      "schema": { "$ref": "#/entities/StaffDirectory" },
+      "description": "Staff ID to internal Firebase Auth identifier lookup."
     },
     "/staff_invites/{inviteId}": {
       "schema": { "$ref": "#/entities/StaffInvite" },

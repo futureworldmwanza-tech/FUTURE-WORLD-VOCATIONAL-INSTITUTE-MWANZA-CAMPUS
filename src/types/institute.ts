@@ -37,6 +37,7 @@ export type ModuleId =
 
 export interface StaffMember {
   uid: string;
+  staffId?: string;
   fullName: string;
   email: string;
   phone: string;
@@ -47,6 +48,13 @@ export interface StaffMember {
   updatedAt?: unknown;
   createdBy: string;
   lastLoginAt?: string;
+}
+
+export interface SharedGateMeta {
+  gateVersion: number;
+  gateSalt: string;
+  updatedAt?: unknown;
+  updatedBy: string;
 }
 
 export interface StaffInvite {

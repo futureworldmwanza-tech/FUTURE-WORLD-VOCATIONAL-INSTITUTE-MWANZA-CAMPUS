@@ -10,14 +10,17 @@ import {
   writeBatch,
   deleteDoc,
 } from 'firebase/firestore';
-import { createUserWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail, signOut } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  signOut,
+} from 'firebase/auth';
 import { auth, db, getSecondaryAuth, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   extractYearMonthFromDate,
   getCourseRegPrefix,
   getTanzaniaNowParts,
   INSTITUTE_INFO,
-  inviteKeyFromEmail,
   isAdminOrManager,
   OFFICIAL_COURSES,
   OUTREACH_OPTIONS,
@@ -35,6 +38,7 @@ import type {
   OutreachStudent,
   Payment,
   Receipt,
+  SharedGateMeta,
   SharedStaffSlot,
   StaffMember,
   StaffRole,
@@ -46,6 +50,195 @@ import type {
 function makeId(prefix: string): string {
   const rand = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10);
   return `${prefix}_${Date.now()}_${rand}`;
+}
+
+export function normalizeStaffKey(input: string): string {
+  return input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 60);
+}
+
+export function staffKeyToInternalAuthEmail(staffKey: string, suffix?: string): string {
+  const cleanKey = normalizeStaffKey(staffKey);
+  return suffix ? `${cleanKey}.${suffix}@staff.fwvi.local` : `${cleanKey}@staff.fwvi.local`;
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export function generateRandomSaltHex(byteLength = 16): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function getSharedGateMeta(): Promise<SharedGateMeta | null> {
+  try {
+    const snap = await getDoc(doc(db, 'system_settings', 'shared_gate_meta'));
+    if (!snap.exists()) return null;
+    return snap.data() as SharedGateMeta;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifySharedGateForSession(
+  uid: string,
+  sharedPassword: string,
+  meta: SharedGateMeta
+): Promise<void> {
+  const gateHash = await sha256Hex(`${meta.gateSalt}:${sharedPassword}`);
+  await setDoc(doc(db, 'staff_sessions', uid), {
+    uid,
+    gateVersion: meta.gateVersion,
+    gateHash,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function verifyExistingStaffSession(uid: string, gateVersion: number): Promise<boolean> {
+  try {
+    const snap = await getDoc(doc(db, 'staff_sessions', uid));
+    if (!snap.exists()) return false;
+    return Number(snap.data().gateVersion) === Number(gateVersion);
+  } catch {
+    return false;
+  }
+}
+
+export async function setOrRotateSharedPassword(params: {
+  newSharedPassword: string;
+  actor: StaffMember;
+}): Promise<{ gateVersion: number }> {
+  const trimmed = params.newSharedPassword;
+  if (trimmed.length < 8) {
+    throw new Error('Shared Password lazima iwe na angalau herufi 8.');
+  }
+
+  const existingMeta = await getSharedGateMeta();
+  const nextVersion = existingMeta ? Number(existingMeta.gateVersion) + 1 : 1;
+  const gateSalt = generateRandomSaltHex(16);
+  const gateHash = await sha256Hex(`${gateSalt}:${trimmed}`);
+
+  const gateRef = doc(db, 'system_settings', 'shared_gate');
+  const metaRef = doc(db, 'system_settings', 'shared_gate_meta');
+  const batch = writeBatch(db);
+
+  if (nextVersion === 1) {
+    batch.set(gateRef, {
+      gateHash,
+      gateSalt,
+      gateVersion: 1,
+      updatedAt: serverTimestamp(),
+      updatedBy: params.actor.uid,
+    });
+    batch.set(metaRef, {
+      gateVersion: 1,
+      gateSalt,
+      updatedAt: serverTimestamp(),
+      updatedBy: params.actor.uid,
+    });
+  } else {
+    batch.update(gateRef, {
+      gateHash,
+      gateSalt,
+      gateVersion: nextVersion,
+      updatedAt: serverTimestamp(),
+      updatedBy: params.actor.uid,
+    });
+    batch.update(metaRef, {
+      gateVersion: nextVersion,
+      gateSalt,
+      updatedAt: serverTimestamp(),
+      updatedBy: params.actor.uid,
+    });
+  }
+
+  try {
+    await batch.commit();
+    // Update the SuperAdmin's own active session AFTER shared_gate is committed so rules see the new version.
+    await setDoc(doc(db, 'staff_sessions', params.actor.uid), {
+      uid: params.actor.uid,
+      gateVersion: nextVersion,
+      gateHash,
+      updatedAt: serverTimestamp(),
+    });
+    await logActivity({
+      action: nextVersion === 1 ? 'Initialized College Shared Password' : 'Changed College Shared Password',
+      category: 'staff',
+      details: `Super Admin updated College Shared Password (version ${nextVersion}). All previous sessions must re-authenticate with the new Shared Password.`,
+      targetId: 'shared_gate',
+      actorUid: params.actor.uid,
+      actorName: params.actor.fullName,
+      actorRole: params.actor.role,
+    });
+    return { gateVersion: nextVersion };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'system_settings/shared_gate');
+  }
+}
+
+export async function resolveStaffAuthIdentifier(staffInput: string): Promise<{ authEmail: string; staffKey: string }> {
+  const trimmed = staffInput.trim();
+  if (!trimmed) {
+    throw new Error('Weka Staff Username / Staff ID.');
+  }
+
+  if (trimmed.includes('@')) {
+    const localPart = trimmed.split('@')[0] || '';
+    return {
+      authEmail: trimmed.toLowerCase(),
+      staffKey: normalizeStaffKey(localPart) || 'staff',
+    };
+  }
+
+  const staffKey = normalizeStaffKey(trimmed);
+  if (staffKey.length < 2) {
+    throw new Error('Staff Username / Staff ID lazima iwe na angalau herufi/namba 2.');
+  }
+
+  try {
+    const dirSnap = await getDoc(doc(db, 'staff_directory', staffKey));
+    if (dirSnap.exists()) {
+      const data = dirSnap.data() as { authIdentifier?: string };
+      if (data.authIdentifier) {
+        return { authEmail: data.authIdentifier.toLowerCase(), staffKey };
+      }
+    }
+  } catch {
+    // Fallback below if directory read fails or entry does not exist yet
+  }
+
+  if (staffKey === 'phiderisanthony' || staffKey === 'superadmin' || staffKey === 'fwvi_superadmin') {
+    return { authEmail: 'phiderisanthony@gmail.com', staffKey };
+  }
+
+  return { authEmail: staffKeyToInternalAuthEmail(staffKey), staffKey };
+}
+
+export async function upsertStaffDirectoryEntry(params: {
+  staffKey: string;
+  authIdentifier: string;
+  actorUid: string;
+}): Promise<void> {
+  const cleanKey = normalizeStaffKey(params.staffKey);
+  if (cleanKey.length < 2) return;
+  await setDoc(doc(db, 'staff_directory', cleanKey), {
+    staffKey: cleanKey,
+    authIdentifier: params.authIdentifier.trim().toLowerCase(),
+    updatedAt: serverTimestamp(),
+    updatedBy: params.actorUid,
+  });
 }
 
 export async function logActivity(params: {
@@ -710,140 +903,116 @@ export async function saveAttendanceBatch(
 }
 
 /**
- * Staff account creation by Admin.
- * Supports:
- * 1) Creating a real Email/Password Firebase Auth user via secondary Auth app + writing /staff/{uid}
- * 2) Pre-authorizing a Google Sign-In invite in /staff_invites/{key}
+ * Staff account creation by Admin / Super Admin using Staff ID / Username + personal password.
  */
 export async function createStaffAccountByAdmin(
   params: {
-    mode: 'email-password' | 'google-invite';
+    staffId: string;
     fullName: string;
-    email: string;
     phone: string;
     role: StaffRole;
     status: StaffStatus;
     assignedCourses: string[];
-    temporaryPassword?: string;
-    sendVerification?: boolean;
+    personalPassword: string;
   },
   actor: StaffMember
-): Promise<{ uid?: string; inviteId?: string; message: string }> {
-  const normalizedEmail = params.email.trim().toLowerCase();
+): Promise<{ uid: string; staffId: string; message: string }> {
+  const staffKey = normalizeStaffKey(params.staffId);
+  if (staffKey.length < 2 || !/^[a-z0-9_-]{2,60}$/.test(staffKey)) {
+    throw new Error('Staff Username / Staff ID lazima iwe na herufi/namba 2–60 (mfano: juma_hassan au FW-REG01).');
+  }
+  if (!params.personalPassword || params.personalPassword.length < 8) {
+    throw new Error('Password binafsi ya staff lazima iwe na angalau herufi 8.');
+  }
 
-  if (params.mode === 'email-password') {
-    if (!params.temporaryPassword || params.temporaryPassword.length < 8) {
-      throw new Error('Temporary password must be at least 8 characters.');
+  // Check if Staff ID is already registered in staff_directory
+  const dirRef = doc(db, 'staff_directory', staffKey);
+  try {
+    const existingDir = await getDoc(dirRef);
+    if (existingDir.exists()) {
+      throw new Error(`Staff Username / Staff ID "${staffKey}" tayari inatumika. Chagua nyingine.`);
     }
-
-    const secondaryAuth = getSecondaryAuth();
-    let newUid = '';
-
-    try {
-      const cred = await createUserWithEmailAndPassword(secondaryAuth, normalizedEmail, params.temporaryPassword);
-      newUid = cred.user.uid;
-      if (params.sendVerification) {
-        try {
-          await sendEmailVerification(cred.user);
-        } catch {
-          // Non-fatal if verification email rate-limited
-        }
-      }
-      await signOut(secondaryAuth);
-    } catch (authErr) {
-      const msg = authErr instanceof Error ? authErr.message : String(authErr);
-      if (msg.includes('auth/operation-not-allowed')) {
-        throw new Error(
-          'Email/Password Sign-in is not yet enabled in Firebase Console. Enable Authentication > Sign-in method > Email/Password in your Firebase Console, OR switch to "Pre-Authorize Google Sign-In" mode.'
-        );
-      }
-      if (msg.includes('auth/email-already-in-use')) {
-        throw new Error(
-          'This email already has a Firebase Authentication account. Use "Pre-Authorize Google Sign-In" or have the user sign in so their UID can be linked.'
-        );
-      }
-      throw authErr;
-    }
-
-    try {
-      await setDoc(doc(db, 'staff', newUid), {
-        uid: newUid,
-        fullName: params.fullName.trim(),
-        email: normalizedEmail,
-        phone: params.phone.trim(),
-        role: params.role,
-        status: params.status,
-        assignedCourses: params.assignedCourses,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        createdBy: actor.uid,
-      });
-
-      if (isAdminOrManager(params.role)) {
-        await setDoc(doc(db, 'admins', newUid), {
-          uid: newUid,
-          email: normalizedEmail,
-          createdAt: serverTimestamp(),
-        });
-      }
-
-      await logActivity({
-        action: 'Created Staff Account',
-        category: 'staff',
-        details: `Created Email/Password account for ${params.fullName} (${normalizedEmail}) with role ${params.role} (${params.status})`,
-        targetId: newUid,
-        actorUid: actor.uid,
-        actorName: actor.fullName,
-        actorRole: actor.role,
-      });
-
-      return {
-        uid: newUid,
-        message: `Account created for ${params.fullName} (${params.role}). Share login credentials securely or trigger a password reset link.`,
-      };
-    } catch (dbErr) {
-      handleFirestoreError(dbErr, OperationType.CREATE, `staff/${newUid}`);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('tayari inatumika')) {
+      throw err;
     }
   }
 
-  // Google Sign-In Pre-Authorization Invite
-  const inviteId = inviteKeyFromEmail(normalizedEmail);
+  const internalEmail = staffKeyToInternalAuthEmail(staffKey);
+  const secondaryAuth = getSecondaryAuth();
+  let newUid = '';
+
   try {
-    await setDoc(doc(db, 'staff_invites', inviteId), {
-      email: normalizedEmail,
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, internalEmail, params.personalPassword);
+    newUid = cred.user.uid;
+    await signOut(secondaryAuth);
+  } catch (authErr) {
+    const msg = authErr instanceof Error ? authErr.message : String(authErr);
+    if (msg.includes('auth/operation-not-allowed')) {
+      throw new Error(
+        'Email/Password Sign-in bado haijawashwa kwenye Firebase Console (Authentication > Sign-in method > Email/Password).'
+      );
+    }
+    if (msg.includes('auth/email-already-in-use')) {
+      throw new Error(`Staff ID "${staffKey}" tayari ipo kwenye mfumo. Chagua Staff ID nyingine.`);
+    }
+    throw authErr;
+  }
+
+  try {
+    await setDoc(doc(db, 'staff', newUid), {
+      uid: newUid,
+      staffId: staffKey,
       fullName: params.fullName.trim(),
+      email: internalEmail,
       phone: params.phone.trim(),
       role: params.role,
-      status: params.status === 'Active' ? 'Active' : 'Inactive',
+      status: params.status,
       assignedCourses: params.assignedCourses,
-      claimed: false,
-      claimedUid: '',
-      createdBy: actor.uid,
       createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      createdBy: actor.uid,
     });
 
+    await setDoc(dirRef, {
+      staffKey,
+      authIdentifier: internalEmail,
+      updatedAt: serverTimestamp(),
+      updatedBy: actor.uid,
+    });
+
+    if (isAdminOrManager(params.role)) {
+      await setDoc(doc(db, 'admins', newUid), {
+        uid: newUid,
+        email: internalEmail,
+        createdAt: serverTimestamp(),
+      });
+    }
+
     await logActivity({
-      action: 'Created Staff Pre-Authorization',
+      action: 'Created Staff Account',
       category: 'staff',
-      details: `Pre-authorized ${params.fullName} (${normalizedEmail}) as ${params.role} for Google Sign-In`,
-      targetId: inviteId,
+      details: `Created account for ${params.fullName} (Staff ID: ${staffKey}) with role ${params.role} (${params.status})`,
+      targetId: newUid,
       actorUid: actor.uid,
       actorName: actor.fullName,
       actorRole: actor.role,
     });
 
     return {
-      inviteId,
-      message: `${params.fullName} (${normalizedEmail}) pre-authorized as ${params.role}. They can now sign in with Google using this email.`,
+      uid: newUid,
+      staffId: staffKey,
+      message: `Akaunti ya ${params.fullName} (Staff ID: ${staffKey} · Role: ${params.role}) imeundwa. Mpe Staff ID, Password yake binafsi, na Shared Password ya chuo.`,
     };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `staff_invites/${inviteId}`);
+  } catch (dbErr) {
+    handleFirestoreError(dbErr, OperationType.CREATE, `staff/${newUid}`);
   }
 }
 
 export async function updateStaffMemberByAdmin(
   target: StaffMember,
   updates: {
+    staffId?: string;
     fullName: string;
     phone: string;
     role: StaffRole;
@@ -853,15 +1022,52 @@ export async function updateStaffMemberByAdmin(
   actor: StaffMember
 ): Promise<void> {
   const path = `staff/${target.uid}`;
+  const cleanStaffId = updates.staffId !== undefined ? normalizeStaffKey(updates.staffId) : target.staffId;
+  if (updates.staffId !== undefined && (!cleanStaffId || cleanStaffId.length < 2)) {
+    throw new Error('Staff Username / Staff ID lazima iwe na angalau herufi 2.');
+  }
+
+  if (cleanStaffId) {
+    const existingDir = await getDoc(doc(db, 'staff_directory', cleanStaffId));
+    if (
+      existingDir.exists() &&
+      String(existingDir.data().authIdentifier || '').toLowerCase() !== target.email.toLowerCase()
+    ) {
+      throw new Error(
+        `Staff ID "${cleanStaffId}" tayari inatumiwa na akaunti nyingine (${String(existingDir.data().authIdentifier || '')}). Badilisha Staff ID iwe ya kipekee (mfano: ${cleanStaffId}_2) au futa akaunti ya zamani iliyojirudia.`
+      );
+    }
+  }
+
   try {
-    await updateDoc(doc(db, 'staff', target.uid), {
+    const updatePayload: Record<string, unknown> = {
       fullName: updates.fullName.trim(),
       phone: updates.phone.trim(),
       role: updates.role,
       status: updates.status,
       assignedCourses: updates.assignedCourses,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (cleanStaffId) {
+      updatePayload.staffId = cleanStaffId;
+    }
+
+    await updateDoc(doc(db, 'staff', target.uid), updatePayload);
+
+    if (cleanStaffId) {
+      await upsertStaffDirectoryEntry({
+        staffKey: cleanStaffId,
+        authIdentifier: target.email,
+        actorUid: actor.uid,
+      });
+      if (target.staffId && target.staffId !== cleanStaffId) {
+        try {
+          await deleteDoc(doc(db, 'staff_directory', target.staffId));
+        } catch {
+          // ignore if old directory entry didn't exist or protected
+        }
+      }
+    }
 
     if (isAdminOrManager(updates.role) && updates.status === 'Active') {
       const adminSnap = await getDoc(doc(db, 'admins', target.uid));
@@ -877,7 +1083,7 @@ export async function updateStaffMemberByAdmin(
     await logActivity({
       action: 'Updated Staff Account',
       category: 'staff',
-      details: `Updated ${updates.fullName} (${target.email}) — Role: ${updates.role}, Status: ${updates.status}`,
+      details: `Updated ${updates.fullName} (${cleanStaffId || target.email}) — Role: ${updates.role}, Status: ${updates.status}`,
       targetId: target.uid,
       actorUid: actor.uid,
       actorName: actor.fullName,
@@ -885,6 +1091,130 @@ export async function updateStaffMemberByAdmin(
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Super Admin issues a new personal password for a staff member by creating a fresh credentialed UID
+ * mapped to the exact same Staff ID in staff_directory and removing the old inactive UID record.
+ * Historical student/payment/receipt records store actor names/IDs as data fields and remain untouched.
+ */
+export async function resetStaffPasswordBySuperAdmin(params: {
+  target: StaffMember;
+  newPersonalPassword: string;
+  actor: StaffMember;
+}): Promise<{ newUid: string; staffId: string }> {
+  const { target, newPersonalPassword, actor } = params;
+  if (target.uid === actor.uid) {
+    throw new Error('Kubadilisha password yako mwenyewe, tumia My Staff Profile > Change My Password.');
+  }
+  if (!newPersonalPassword || newPersonalPassword.length < 8) {
+    throw new Error('Password mpya ya staff lazima iwe na angalau herufi 8.');
+  }
+
+  const rawKey = target.staffId || target.email.split('@')[0] || target.fullName;
+  const staffKey = normalizeStaffKey(rawKey);
+  if (staffKey.length < 2) {
+    throw new Error('Weka Staff ID halali kwa mfanyakazi huyu kabla ya kubadilisha password.');
+  }
+
+  const suffix = Math.random().toString(36).slice(2, 7);
+  const freshAuthEmail = staffKeyToInternalAuthEmail(staffKey, suffix);
+  const secondaryAuth = getSecondaryAuth();
+  let newUid = '';
+
+  try {
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, freshAuthEmail, newPersonalPassword);
+    newUid = cred.user.uid;
+    await signOut(secondaryAuth);
+  } catch (authErr) {
+    const msg = authErr instanceof Error ? authErr.message : String(authErr);
+    if (msg.includes('auth/operation-not-allowed')) {
+      throw new Error('Email/Password Sign-in haijawashwa kwenye Firebase Console.');
+    }
+    throw authErr;
+  }
+
+  try {
+    await setDoc(doc(db, 'staff', newUid), {
+      uid: newUid,
+      staffId: staffKey,
+      fullName: target.fullName,
+      email: freshAuthEmail,
+      phone: target.phone || '',
+      role: target.role,
+      status: target.status,
+      assignedCourses: target.assignedCourses || [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      createdBy: actor.uid,
+    });
+
+    await upsertStaffDirectoryEntry({
+      staffKey,
+      authIdentifier: freshAuthEmail,
+      actorUid: actor.uid,
+    });
+
+    if (isAdminOrManager(target.role) && target.status === 'Active') {
+      await setDoc(doc(db, 'admins', newUid), {
+        uid: newUid,
+        email: freshAuthEmail,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    // Revoke old UID staff record so old password loses all Firestore access immediately
+    await deleteDoc(doc(db, 'staff', target.uid));
+
+    await logActivity({
+      action: 'Reset Staff Personal Password',
+      category: 'staff',
+      details: `Super Admin issued a new personal password for ${target.fullName} (Staff ID: ${staffKey}). Previous credential revoked.`,
+      targetId: newUid,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+
+    return { newUid, staffId: staffKey };
+  } catch (dbErr) {
+    handleFirestoreError(dbErr, OperationType.WRITE, `staff/${newUid}`);
+  }
+}
+
+export async function deleteStaffMemberByAdmin(target: StaffMember, actor: StaffMember): Promise<void> {
+  if (target.uid === actor.uid) {
+    throw new Error('Huwezi kufuta akaunti yako mwenyewe ukiwa umeingia.');
+  }
+  const path = `staff/${target.uid}`;
+  try {
+    await deleteDoc(doc(db, 'staff', target.uid));
+    if (target.staffId) {
+      const dirRef = doc(db, 'staff_directory', target.staffId);
+      try {
+        const dirSnap = await getDoc(dirRef);
+        if (
+          dirSnap.exists() &&
+          String(dirSnap.data().authIdentifier || '').toLowerCase() === target.email.toLowerCase()
+        ) {
+          await deleteDoc(dirRef);
+        }
+      } catch {
+        // ignore if directory entry missing or owned by another record
+      }
+    }
+    await logActivity({
+      action: 'Deleted Staff Account',
+      category: 'staff',
+      details: `Removed staff account ${target.fullName} (${target.staffId || target.email} · ${target.role}).`,
+      targetId: target.uid,
+      actorUid: actor.uid,
+      actorName: actor.fullName,
+      actorRole: actor.role,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 

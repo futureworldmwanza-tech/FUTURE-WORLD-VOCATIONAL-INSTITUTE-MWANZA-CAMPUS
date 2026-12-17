@@ -348,6 +348,16 @@ export function DashboardView({
               Print Lists
             </button>
           )}
+          {canAccessModule('staff-management') && (
+            <button
+              type="button"
+              onClick={() => onNavigate('staff-management')}
+              className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#820d14] text-white text-xs font-semibold rounded-lg hover:bg-red-900 transition-colors cursor-pointer"
+            >
+              <UserCog className="w-4 h-4" />
+              Staff Management
+            </button>
+          )}
         </div>
       </div>
 

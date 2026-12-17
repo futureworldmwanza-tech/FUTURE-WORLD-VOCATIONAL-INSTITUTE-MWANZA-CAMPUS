@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { DataProvider } from './context/DataContext';
 import { LoginPortal } from './components/LoginPortal';
@@ -16,7 +16,7 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import type { Course, ModuleId, StaffRole, Student } from './types/institute';
 
 function AuthenticatedWorkspace() {
-  const { firebaseUser, staffProfile, authLoading, needsMemberSelection, canAccessModule } = useAuth();
+  const { firebaseUser, staffProfile, sharedGateMeta, authLoading, needsMemberSelection, canAccessModule } = useAuth();
 
   const [activeModule, setActiveModule] = useState<ModuleId>('dashboard');
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
@@ -24,12 +24,27 @@ function AuthenticatedWorkspace() {
   const [paymentStudentId, setPaymentStudentId] = useState<string | null>(null);
   const [paymentProgramType, setPaymentProgramType] = useState<'vocational' | 'outreach'>('vocational');
   const [preselectedStaffRole, setPreselectedStaffRole] = useState<StaffRole | null>(null);
+  const didAutoRouteToSharedSetup = useRef(false);
 
   useEffect(() => {
-    if (staffProfile && !canAccessModule(activeModule)) {
-      setActiveModule('dashboard');
+    if (!staffProfile) {
+      didAutoRouteToSharedSetup.current = false;
+      return;
     }
-  }, [staffProfile, activeModule, canAccessModule]);
+    if (!canAccessModule(activeModule)) {
+      setActiveModule('dashboard');
+      return;
+    }
+    if (
+      !didAutoRouteToSharedSetup.current &&
+      !sharedGateMeta &&
+      staffProfile.role === 'SuperAdmin' &&
+      canAccessModule('staff-management')
+    ) {
+      didAutoRouteToSharedSetup.current = true;
+      setActiveModule('staff-management');
+    }
+  }, [staffProfile, sharedGateMeta, activeModule, canAccessModule]);
 
   if (authLoading || !firebaseUser || !staffProfile || staffProfile.status !== 'Active' || needsMemberSelection) {
     return <LoginPortal />;
@@ -148,6 +163,7 @@ function AuthenticatedWorkspace() {
         <StaffManagementView
           preselectedRole={preselectedStaffRole}
           onClearPreselectedRole={() => setPreselectedStaffRole(null)}
+          onNavigateToDashboard={() => setActiveModule('dashboard')}
         />
       )}
 

@@ -117,7 +117,7 @@ export function LayoutShell({
   onNavigate: (id: ModuleId) => void;
   children: React.ReactNode;
 }) {
-  const { staffProfile, portalSettings, canAccessModule, switchSharedMember, signOutUser } = useAuth();
+  const { staffProfile, canAccessModule, signOutUser } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
   const tz = getTanzaniaNowParts();
 
@@ -199,24 +199,11 @@ export function LayoutShell({
           <div className="min-w-0">
             <div className="text-xs font-semibold text-white truncate">{staffProfile?.fullName}</div>
             <div className="text-[11px] text-slate-400 truncate">
-              {formatRoleLabel(staffProfile?.role)} · {staffProfile?.email}
+              {formatRoleLabel(staffProfile?.role)} · {staffProfile?.staffId || staffProfile?.email}
             </div>
           </div>
         </button>
         <PWAInstallButton variant="full" />
-        {portalSettings?.sharedModeEnabled && (
-          <button
-            type="button"
-            onClick={() => {
-              setMobileOpen(false);
-              switchSharedMember();
-            }}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-amber-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors cursor-pointer"
-          >
-            <UserCog className="w-3.5 h-3.5" />
-            Switch Role / Badili Mtumiaji
-          </button>
-        )}
         <button
           type="button"
           onClick={signOutUser}
@@ -251,10 +238,11 @@ export function LayoutShell({
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-2 -ml-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
+              className="lg:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 -ml-1 text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
               aria-label="Open menu"
             >
-              <Menu className="w-5 h-5" />
+              <Menu className="w-4 h-4" />
+              <span className="text-xs font-semibold">Menu</span>
             </button>
             <InstituteLogo
               alt="FWVI Logo"
