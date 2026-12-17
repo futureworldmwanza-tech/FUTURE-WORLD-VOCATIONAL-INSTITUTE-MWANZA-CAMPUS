@@ -130,7 +130,7 @@ function formatAuthErrorMessage(err: unknown): string {
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
     case 'auth/user-not-found':
-      return 'Staff ID au Staff Password si sahihi. Hakikisha umeingiza taarifa sahihi au wasiliana na Super Admin.';
+      return 'Staff ID au Staff Password si sahihi. Hakikisha Staff ID na Password binafsi ni sahihi (kama hujawahi kujiwekea Staff Password ya Super Admin, iweke kwanza ndani ya Staff Management -> Change My Staff Password).';
     case 'auth/user-disabled':
       return 'Akaunti hii imezimwa. Wasiliana na Super Admin.';
     case 'auth/too-many-requests':

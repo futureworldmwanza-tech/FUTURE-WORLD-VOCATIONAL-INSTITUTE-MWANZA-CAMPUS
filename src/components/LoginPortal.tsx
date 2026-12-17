@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, LogOut, ShieldAlert, ShieldCheck, UserCheck } from 'lucide-react';
+import { doc, getDoc } from 'firebase/firestore';
 import { INSTITUTE_INFO } from '../constants/catalog';
 import { useAuth } from '../context/AuthContext';
+import { db } from '../lib/firebase';
 import { InstituteLogo } from './InstituteLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -28,10 +30,10 @@ export function LoginPortal() {
   const [showSharedPassword, setShowSharedPassword] = useState(false);
 
   const [setupMode, setSetupMode] = useState(false);
+  const [superAdminReady, setSuperAdminReady] = useState(true);
   const [bootstrapStaffId, setBootstrapStaffId] = useState('');
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
-  const [setupEmail, setSetupEmail] = useState('');
   const [setupStaffPassword, setSetupStaffPassword] = useState('');
   const [bootstrapSharedPassword, setBootstrapSharedPassword] = useState('');
   const [showSetupStaffPw, setShowSetupStaffPw] = useState(false);
@@ -39,6 +41,30 @@ export function LoginPortal() {
 
   const [submitting, setSubmitting] = useState(false);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
+
+  const isPreviewHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname.endsWith('.run.app') ||
+      window.location.hostname.endsWith('.firebaseapp.com') ||
+      window.location.hostname.endsWith('.web.app'));
+
+  useEffect(() => {
+    let active = true;
+    getDoc(doc(db, 'staff_directory', 'superadmin'))
+      .then((snap) => {
+        if (active) {
+          setSuperAdminReady(snap.exists());
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setSuperAdminReady(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   if (authLoading) {
     return (
@@ -259,7 +285,6 @@ export function LoginPortal() {
         staffId: bootstrapStaffId,
         fullName,
         phone,
-        email: setupEmail,
         staffPassword: setupStaffPassword,
         sharedPassword: bootstrapSharedPassword,
       });
@@ -360,49 +385,51 @@ export function LoginPortal() {
 
         {/* Right Form Panel */}
         <div className="lg:col-span-3 p-6 sm:p-8 flex flex-col justify-center">
-          <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-lg mb-5">
-            <button
-              type="button"
-              onClick={() => {
-                clearAuthError();
-                setInfoMessage(null);
-                setSetupMode(false);
-              }}
-              className={`flex-1 py-2 px-3 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer ${
-                !setupMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Staff Login
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                clearAuthError();
-                setInfoMessage(null);
-                setSetupMode(true);
-              }}
-              className={`flex-1 py-2 px-3 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 ${
-                setupMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <ShieldCheck className="w-4 h-4 shrink-0 text-red-600" />
-              <span>Set Super Admin</span>
-            </button>
-          </div>
+          {!superAdminReady && (
+            <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-lg mb-5">
+              <button
+                type="button"
+                onClick={() => {
+                  clearAuthError();
+                  setInfoMessage(null);
+                  setSetupMode(false);
+                }}
+                className={`flex-1 py-2 px-3 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer ${
+                  !setupMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Staff Login
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearAuthError();
+                  setInfoMessage(null);
+                  setSetupMode(true);
+                }}
+                className={`flex-1 py-2 px-3 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+                  setupMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ShieldCheck className="w-4 h-4 shrink-0 text-red-600" />
+                <span>Set Super Admin</span>
+              </button>
+            </div>
+          )}
 
           {!setupMode ? (
             <>
               <div className="pb-4 border-b border-slate-200">
                 <h2 className="text-lg font-bold text-slate-900">Staff Sign In</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Ingiza Staff ID / Email, Staff Password binafsi, na Shared Password ya Chuo. (Kama hujawahi kuweka password, bonyeza kitufe cha kijani chini au tab ya <strong>Set Super Admin</strong>.)
+                  Ingiza Staff Username / Staff ID yako, Staff Password binafsi, na Shared Password ya Chuo.
                 </p>
               </div>
 
               <form onSubmit={handleStaffLogin} className="mt-5 space-y-4">
                 <div>
                   <label className="block text-sm font-medium text-slate-700 mb-1.5">
-                    Staff Username / Staff ID / Email
+                    Staff Username / Staff ID
                   </label>
                   <div className="relative">
                     <UserCheck className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -412,7 +439,7 @@ export function LoginPortal() {
                       autoComplete="username"
                       value={staffId}
                       onChange={(e) => setStaffId(e.target.value)}
-                      placeholder="e.g. superadmin au phiderisanthony@gmail.com"
+                      placeholder="e.g. superadmin au fwvi_admin"
                       className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
                     />
                   </div>
@@ -490,19 +517,21 @@ export function LoginPortal() {
                 </button>
               </form>
 
-              <div className="mt-5 pt-4 border-t border-slate-200 space-y-2">
-                <p className="text-[11px] font-medium text-slate-600 text-center">
-                  Hujui au huna password bado? Mmiliki (Owner) ingia moja kwa moja bila password:
-                </p>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={handleOwnerDirectSignIn}
-                  className="w-full py-2.5 px-3.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-semibold rounded-lg disabled:opacity-60 transition-colors cursor-pointer"
-                >
-                  {submitting ? 'Inaingia na Google...' : 'Ingia na Google (phiderisanthony@gmail.com) — Bila Password'}
-                </button>
-              </div>
+              {isPreviewHost && (
+                <div className="mt-5 pt-4 border-t border-slate-200 space-y-2">
+                  <p className="text-[11px] font-medium text-slate-500 text-center">
+                    Owner Recovery (AI Studio pekee — kuweka au kubadilisha passwords):
+                  </p>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={handleOwnerDirectSignIn}
+                    className="w-full py-2 px-3.5 border border-emerald-700 text-emerald-800 hover:bg-emerald-50 text-xs font-semibold rounded-lg disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    {submitting ? 'Inaingia...' : 'Fungua Staff Management (Owner)'}
+                  </button>
+                </div>
+              )}
             </>
           ) : (
             <>
@@ -570,18 +599,6 @@ export function LoginPortal() {
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
                       placeholder="+255 7XX XXX XXX (hiari)"
-                      className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Recovery Email (Acha wazi)
-                    </label>
-                    <input
-                      type="email"
-                      value={setupEmail}
-                      onChange={(e) => setSetupEmail(e.target.value)}
-                      placeholder="Acha wazi (sio lazima)"
                       className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
                     />
                   </div>
@@ -657,32 +674,28 @@ export function LoginPortal() {
                 </button>
               </form>
 
-              <div className="mt-4 p-3.5 rounded-lg border bg-emerald-50 border-emerald-300 space-y-2.5">
-                <p className="text-xs font-semibold text-emerald-950">
-                  Njia ya Haraka kwa Owner (Bila Kujaza Fomu)
-                </p>
-                <p className="text-[11px] text-emerald-900 leading-relaxed">
-                  Kama fomu ya juu inakataa, ingia moja kwa moja kama Owner (<strong>phiderisanthony@gmail.com</strong>) na Google ili ufungue <strong>Staff Management</strong> — humo ndani utaweka <strong>College Shared Password</strong> na kuongeza Admins &amp; Staff wote!
-                </p>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={handleOwnerDirectSignIn}
-                  className="w-full py-2.5 px-3 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg disabled:opacity-60 transition-colors cursor-pointer"
-                >
-                  {submitting ? 'Signing In as Owner...' : 'Ingia kama Owner (phiderisanthony@gmail.com) → Staff Management'}
-                </button>
-                {authError && (
+              {isPreviewHost && (
+                <div className="mt-4 p-3.5 rounded-lg border bg-emerald-50 border-emerald-300 space-y-2.5">
                   <button
                     type="button"
                     disabled={submitting}
-                    onClick={handleOwnerGoogleSetup}
-                    className="w-full py-2 px-3 border border-emerald-700 text-emerald-900 bg-white hover:bg-emerald-100 text-[11px] font-semibold rounded-lg disabled:opacity-60 transition-colors cursor-pointer"
+                    onClick={handleOwnerDirectSignIn}
+                    className="w-full py-2.5 px-3 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg disabled:opacity-60 transition-colors cursor-pointer"
                   >
-                    Weka na Passwords za Fomu Hapo Juu kwa Google
+                    {submitting ? 'Signing In as Owner...' : 'Fungua Staff Management (Owner Preview)'}
                   </button>
-                )}
-              </div>
+                  {authError && (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={handleOwnerGoogleSetup}
+                      className="w-full py-2 px-3 border border-emerald-700 text-emerald-900 bg-white hover:bg-emerald-100 text-[11px] font-semibold rounded-lg disabled:opacity-60 transition-colors cursor-pointer"
+                    >
+                      Weka na Passwords za Fomu Hapo Juu
+                    </button>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>
