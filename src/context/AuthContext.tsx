@@ -121,7 +121,7 @@ function formatAuthErrorMessage(err: unknown): string {
     case 'auth/network-request-failed':
       return 'Hitilafu ya mtandao wakati wa kuwasiliana na Firebase Authentication (auth/network-request-failed). Hakikisha intaneti ipo na hakuna ad-blocker/VPN inayozuia googleapis.com.';
     case 'auth/unauthorized-domain':
-      return 'Domain ya ukurasa huu haijaongezwa kwenye Firebase Console (Project gen-lang-client-0746467578 -> Authentication -> Settings -> Authorized domains). Unaweza pia kutumia tab ya "Set Super Admin" au kuingia kwa Staff ID + Password + Shared Password.';
+      return 'Domain ya ukurasa huu haijaongezwa kwenye Firebase Console (Project future-world-institute -> Authentication -> Settings -> Authorized domains). Unaweza pia kutumia tab ya "Set Super Admin" au kuingia kwa Staff ID + Password + Shared Password.';
     case 'auth/popup-blocked':
       return 'Browser imezuia dirisha la Google (popup-blocked). Ruhusu popups kwenye browser yako kisha jaribu tena, au tumia tab ya "Set Super Admin".';
     case 'auth/popup-closed-by-user':

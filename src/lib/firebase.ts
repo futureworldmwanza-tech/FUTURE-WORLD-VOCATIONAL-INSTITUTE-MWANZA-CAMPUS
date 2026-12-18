@@ -25,7 +25,7 @@ function initPrimaryAuth(targetApp: FirebaseApp): Auth {
   }
 }
 
-export const db: Firestore = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db: Firestore = getFirestore(app);
 export const auth: Auth = initPrimaryAuth(app);
 
 /**
