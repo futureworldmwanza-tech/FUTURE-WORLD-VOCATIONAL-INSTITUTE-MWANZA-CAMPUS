@@ -3,7 +3,12 @@ import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, LogOut, ShieldAlert, ShieldChec
 import { doc, getDoc } from 'firebase/firestore';
 import { INSTITUTE_INFO } from '../constants/catalog';
 import { useAuth } from '../context/AuthContext';
-import { db } from '../lib/firebase';
+import {
+  checkFirebaseAuthorizedHost,
+  db,
+  FIREBASE_PROJECT_ID,
+  isBuiltinFirebaseHost,
+} from '../lib/firebase';
 import { InstituteLogo } from './InstituteLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -41,15 +46,26 @@ export function LoginPortal() {
 
   const [submitting, setSubmitting] = useState(false);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const [hostAuthorizedForGoogle, setHostAuthorizedForGoogle] = useState<boolean>(() =>
+    isBuiltinFirebaseHost()
+  );
 
-  const isPreviewHost =
-    typeof window !== 'undefined' &&
-    (window.location.hostname.endsWith('.run.app') ||
-      window.location.hostname.endsWith('.firebaseapp.com') ||
-      window.location.hostname.endsWith('.web.app'));
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
 
   useEffect(() => {
     let active = true;
+    checkFirebaseAuthorizedHost()
+      .then((authorized) => {
+        if (active) {
+          setHostAuthorizedForGoogle(authorized);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setHostAuthorizedForGoogle(isBuiltinFirebaseHost());
+        }
+      });
+
     getDoc(doc(db, 'staff_directory', 'superadmin'))
       .then((snap) => {
         if (active) {
@@ -385,37 +401,35 @@ export function LoginPortal() {
 
         {/* Right Form Panel */}
         <div className="lg:col-span-3 p-6 sm:p-8 flex flex-col justify-center">
-          {!superAdminReady && (
-            <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-lg mb-5">
-              <button
-                type="button"
-                onClick={() => {
-                  clearAuthError();
-                  setInfoMessage(null);
-                  setSetupMode(false);
-                }}
-                className={`flex-1 py-2 px-3 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer ${
-                  !setupMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Staff Login
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  clearAuthError();
-                  setInfoMessage(null);
-                  setSetupMode(true);
-                }}
-                className={`flex-1 py-2 px-3 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 ${
-                  setupMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <ShieldCheck className="w-4 h-4 shrink-0 text-red-600" />
-                <span>Set Super Admin</span>
-              </button>
-            </div>
-          )}
+          <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-lg mb-5">
+            <button
+              type="button"
+              onClick={() => {
+                clearAuthError();
+                setInfoMessage(null);
+                setSetupMode(false);
+              }}
+              className={`flex-1 py-2 px-3 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer ${
+                !setupMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Staff Login
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearAuthError();
+                setInfoMessage(null);
+                setSetupMode(true);
+              }}
+              className={`flex-1 py-2 px-3 text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+                setupMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0 text-red-600" />
+              <span>Set Super Admin</span>
+            </button>
+          </div>
 
           {!setupMode ? (
             <>
@@ -517,10 +531,10 @@ export function LoginPortal() {
                 </button>
               </form>
 
-              {isPreviewHost && (
+              {hostAuthorizedForGoogle && (
                 <div className="mt-5 pt-4 border-t border-slate-200 space-y-2">
                   <p className="text-[11px] font-medium text-slate-500 text-center">
-                    Owner Recovery (AI Studio pekee — kuweka au kubadilisha passwords):
+                    Owner Recovery (kuweka au kubadilisha passwords):
                   </p>
                   <button
                     type="button"
@@ -557,7 +571,15 @@ export function LoginPortal() {
               </div>
 
               <div className="mt-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 leading-relaxed">
-                Weka <strong>Super Admin</strong> mpya na <strong>College Shared Password</strong> hapa mara moja tu. Data zote zilizopo hazitafutwa. Mara baada ya kuweka, sehemu hii itafungwa na seva moja kwa moja.
+                {superAdminReady ? (
+                  <>
+                    Akaunti ya <strong>Super Admin</strong> tayari imeanzishwa. Kuingia kama kawaida, tumia tab ya <strong>Staff Login</strong> (Staff ID + Staff Password + Shared Password). Data zote zilizopo hazitafutwa.
+                  </>
+                ) : (
+                  <>
+                    Weka <strong>Super Admin</strong> mpya na <strong>College Shared Password</strong> hapa mara moja tu. Data zote zilizopo hazitafutwa.
+                  </>
+                )}
               </div>
 
               <form onSubmit={handleFirstTimeSetup} className="mt-4 space-y-3.5">
@@ -674,7 +696,7 @@ export function LoginPortal() {
                 </button>
               </form>
 
-              {isPreviewHost && (
+              {hostAuthorizedForGoogle ? (
                 <div className="mt-4 p-3.5 rounded-lg border bg-emerald-50 border-emerald-300 space-y-2.5">
                   <button
                     type="button"
@@ -682,7 +704,7 @@ export function LoginPortal() {
                     onClick={handleOwnerDirectSignIn}
                     className="w-full py-2.5 px-3 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg disabled:opacity-60 transition-colors cursor-pointer"
                   >
-                    {submitting ? 'Signing In as Owner...' : 'Fungua Staff Management (Owner Preview)'}
+                    {submitting ? 'Signing In as Owner...' : 'Fungua Staff Management (Owner)'}
                   </button>
                   {authError && (
                     <button
@@ -694,6 +716,10 @@ export function LoginPortal() {
                       Weka na Passwords za Fomu Hapo Juu
                     </button>
                   )}
+                </div>
+              ) : (
+                <div className="mt-4 p-3 rounded-lg border border-slate-200 bg-slate-50 text-[11px] text-slate-600 leading-relaxed">
+                  Kuwasha pia chaguo la Google Owner kwenye domain hii (<strong>{currentHost}</strong>), hakikisha imeongezwa kwenye Firebase Console chini ya Project <strong>{FIREBASE_PROJECT_ID}</strong> → Authentication → Settings → Authorized domains. Kuingia kwa <strong>Staff Login</strong> kunafanya kazi mara moja bila kuhitaji Google popup.
                 </div>
               )}
             </>

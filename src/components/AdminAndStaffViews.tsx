@@ -30,7 +30,7 @@ import {
 } from '../constants/catalog';
 import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
-import { db } from '../lib/firebase';
+import { checkFirebaseAuthorizedHost, db, isBuiltinFirebaseHost } from '../lib/firebase';
 import {
   applyCommonPasswordToRegularStaff,
   createFullSystemBackup,
@@ -76,12 +76,23 @@ export function StaffManagementView({
   } = useAuth();
   const hasPasswordProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'password'));
   const hasGoogleProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'google.com'));
-  const isPreviewHost =
-    typeof window !== 'undefined' &&
-    (window.location.hostname.endsWith('.run.app') ||
-      window.location.hostname.endsWith('.firebaseapp.com') ||
-      window.location.hostname.endsWith('.web.app'));
-  const canGoogleReauth = hasGoogleProvider && isPreviewHost;
+  const [hostAuthorizedForGoogle, setHostAuthorizedForGoogle] = useState<boolean>(() =>
+    isBuiltinFirebaseHost()
+  );
+  useEffect(() => {
+    let active = true;
+    checkFirebaseAuthorizedHost()
+      .then((authorized) => {
+        if (active) setHostAuthorizedForGoogle(authorized);
+      })
+      .catch(() => {
+        if (active) setHostAuthorizedForGoogle(isBuiltinFirebaseHost());
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const canGoogleReauth = hasGoogleProvider && hostAuthorizedForGoogle;
   const { staffList, staffInvites, courses } = useData();
 
   const [showAdd, setShowAdd] = useState(false);
@@ -1901,12 +1912,23 @@ export function ProfileView() {
   const { firebaseUser, staffProfile, changeOwnPassword, refreshProfile } = useAuth();
   const hasPasswordProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'password'));
   const hasGoogleProvider = Boolean(firebaseUser?.providerData.some((p) => p.providerId === 'google.com'));
-  const isPreviewHost =
-    typeof window !== 'undefined' &&
-    (window.location.hostname.endsWith('.run.app') ||
-      window.location.hostname.endsWith('.firebaseapp.com') ||
-      window.location.hostname.endsWith('.web.app'));
-  const canGoogleReauth = hasGoogleProvider && isPreviewHost;
+  const [hostAuthorizedForGoogle, setHostAuthorizedForGoogle] = useState<boolean>(() =>
+    isBuiltinFirebaseHost()
+  );
+  useEffect(() => {
+    let active = true;
+    checkFirebaseAuthorizedHost()
+      .then((authorized) => {
+        if (active) setHostAuthorizedForGoogle(authorized);
+      })
+      .catch(() => {
+        if (active) setHostAuthorizedForGoogle(isBuiltinFirebaseHost());
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const canGoogleReauth = hasGoogleProvider && hostAuthorizedForGoogle;
 
   const [fullName, setFullName] = useState(staffProfile?.fullName || '');
   const [phone, setPhone] = useState(staffProfile?.phone || '');

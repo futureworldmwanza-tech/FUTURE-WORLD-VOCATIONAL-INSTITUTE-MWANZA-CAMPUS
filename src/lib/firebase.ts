@@ -92,6 +92,68 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   throw new Error(JSON.stringify(errInfo));
 }
 
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIREBASE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
+
+let cachedAuthorizedHostPromise: Promise<boolean> | null = null;
+
+export function isBuiltinFirebaseHost(hostname?: string): boolean {
+  const host = (hostname ?? (typeof window !== 'undefined' ? window.location.hostname : '')).toLowerCase();
+  if (!host) return false;
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.endsWith('.run.app') ||
+    host.endsWith('.firebaseapp.com') ||
+    host.endsWith('.web.app')
+  );
+}
+
+/**
+ * Checks window.location.hostname against Firebase Auth's live authorizedDomains list
+ * for the configured Firebase project so popup auth is only shown on authorized hosts.
+ */
+export function checkFirebaseAuthorizedHost(): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  const currentHost = window.location.hostname.toLowerCase();
+  if (!currentHost) return Promise.resolve(false);
+
+  if (cachedAuthorizedHostPromise) return cachedAuthorizedHostPromise;
+
+  cachedAuthorizedHostPromise = (async () => {
+    try {
+      if (!firebaseConfig.apiKey || !firebaseConfig.projectId) {
+        cachedAuthorizedHostPromise = null;
+        return isBuiltinFirebaseHost(currentHost);
+      }
+      const res = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/projects?key=${encodeURIComponent(firebaseConfig.apiKey)}`
+      );
+      if (!res.ok) {
+        cachedAuthorizedHostPromise = null;
+        return isBuiltinFirebaseHost(currentHost);
+      }
+      const data = (await res.json()) as { authorizedDomains?: unknown };
+      if (Array.isArray(data.authorizedDomains)) {
+        return data.authorizedDomains.some((domain) => {
+          if (typeof domain !== 'string') return false;
+          const normalized = domain.trim().toLowerCase();
+          return (
+            currentHost === normalized ||
+            currentHost.endsWith(`.${normalized}`)
+          );
+        });
+      }
+      return isBuiltinFirebaseHost(currentHost);
+    } catch {
+      cachedAuthorizedHostPromise = null;
+      return isBuiltinFirebaseHost(currentHost);
+    }
+  })();
+
+  return cachedAuthorizedHostPromise;
+}
+
 export async function testFirestoreConnection(): Promise<boolean> {
   try {
     await getDocFromServer(doc(db, 'system_settings', 'bootstrap'));
